@@ -251,6 +251,9 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 	ctx, cancel := context.WithTimeout(s.ctx, s.compactTimeout)
 	defer cancel()
 
+	// Postgres and CockroachDB serializable transactions behave differently
+	// (snapshots vs replaying reads at given timestamps) so trying to minimize
+	// differences by keeping compact at read commited like most operations
 	t, err := s.d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to begin transaction: %w", err)
