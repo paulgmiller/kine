@@ -30,22 +30,39 @@ import (
 
 const (
 	defaultDSN = "postgres://postgres:postgres@localhost/"
-)
 
-var (
-	schema = []string{
-		`CREATE TABLE IF NOT EXISTS kine
- 			(
+	createTableSQL = `CREATE TABLE IF NOT EXISTS kine
+			(
 				id BIGSERIAL PRIMARY KEY,
 				name text COLLATE "C",
 				created INTEGER,
 				deleted INTEGER,
 				create_revision BIGINT,
 				prev_revision BIGINT,
- 				lease INTEGER,
- 				value bytea,
- 				old_value bytea
- 			);`,
+				lease INTEGER,
+				value bytea,
+				old_value bytea
+			);`
+
+	// CockroachDB-only physical layout; revisions remain globally unique.
+	createPrefixTableSQL = `CREATE TABLE IF NOT EXISTS kine
+			(
+				id BIGSERIAL CONSTRAINT kine_id_key UNIQUE,
+				name text NOT NULL,
+				created INTEGER,
+				deleted INTEGER,
+				create_revision BIGINT,
+				prev_revision BIGINT,
+				lease INTEGER,
+				value bytea,
+				old_value bytea,
+				PRIMARY KEY (name, id)
+			);`
+)
+
+var (
+	schema = []string{
+		createTableSQL,
 
 		`CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
 		`CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
@@ -133,7 +150,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	dialect.GetRevisionAfterValSQL = query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal")
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
-		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {
+		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && (err.ConstraintName == "kine_pkey" || err.ConstraintName == "kine_id_key") {
 			return true
 		}
 		return false
@@ -170,21 +187,50 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 func setup(db *sql.DB) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
 	var version string
-	collationSupported := true
-	if err := db.QueryRow("select version()").Scan(&version); err == nil && strings.Contains(strings.ToLower(version), "cockroachdb") {
-		// CockroadDB does not seem to support "C" as a collation
-		// It looks like it's using golang.org/x/text/language and ends up calling something like v, err := language.Parse("C")
-		// which parses it as a BCP47 language tag instead of a collation.
-		collationSupported = false
+	isCockroachDB := false
+	if err := db.QueryRow("select version()").Scan(&version); err == nil {
+		isCockroachDB = strings.Contains(strings.ToLower(version), "cockroachdb")
+	}
+	// CockroachDB does not support PostgreSQL's "C" collation.
+	collationSupported := !isCockroachDB
+
+	prefixPrimary, err := strconv.ParseBool(os.Getenv("KINE_COCKROACH_PREFIX_PRIMARY_KEY"))
+	if err != nil && os.Getenv("KINE_COCKROACH_PREFIX_PRIMARY_KEY") != "" {
+		return fmt.Errorf("invalid KINE_COCKROACH_PREFIX_PRIMARY_KEY: %w", err)
+	}
+	if prefixPrimary && !isCockroachDB {
+		return fmt.Errorf("KINE_COCKROACH_PREFIX_PRIMARY_KEY requires CockroachDB")
 	}
 
-	for _, stmt := range schema {
+	for i, stmt := range schema {
+		if i == 0 && prefixPrimary {
+			stmt = createPrefixTableSQL
+		}
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
 		}
 		logrus.Tracef("SETUP EXEC : %v", query.Strip(stmt))
 		if _, err := db.Exec(stmt); err != nil {
 			return err
+		}
+	}
+
+	if prefixPrimary {
+		// CREATE IF NOT EXISTS cannot migrate an existing table.
+		// Fail startup if the table still uses the old primary key.
+		var columns string
+		err := db.QueryRow(`
+			SELECT string_agg(k.column_name, ',' ORDER BY k.ordinal_position)
+			FROM information_schema.key_column_usage AS k
+			JOIN information_schema.table_constraints AS c
+			USING (constraint_catalog, constraint_schema, constraint_name, table_catalog, table_schema, table_name)
+			WHERE c.table_schema = current_schema() AND c.table_name = 'kine'
+			AND c.constraint_type = 'PRIMARY KEY'`).Scan(&columns)
+		if err != nil {
+			return fmt.Errorf("check prefix primary key: %w", err)
+		}
+		if columns != "name,id" {
+			return fmt.Errorf("prefix primary key requires a fresh database: kine primary key is (%s)", columns)
 		}
 	}
 
