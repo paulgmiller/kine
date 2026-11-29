@@ -72,8 +72,7 @@ func (t *Tx) GetCompactRevision(ctx context.Context) (int64, error) {
 	return id, err
 }
 
-func (t *Tx) SetCompactRevision(ctx context.Context, expected, target int64) error {
-	result, err := t.execute(ctx, t.d.UpdateCompactSQL, target, expected)
+func checkCompactRevisionUpdate(result sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
@@ -85,6 +84,11 @@ func (t *Tx) SetCompactRevision(ctx context.Context, expected, target int64) err
 		return server.ErrCompacted
 	}
 	return nil
+}
+
+func (t *Tx) SetCompactRevision(ctx context.Context, expected, target int64) error {
+	logrus.Tracef("TX SETCOMPACTREVISION %v from %v", target, expected)
+	return checkCompactRevisionUpdate(t.execute(ctx, t.d.UpdateCompactSQL, target, expected))
 }
 
 func (t *Tx) Compact(ctx context.Context, from, to int64) (int64, error) {

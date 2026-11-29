@@ -374,6 +374,11 @@ func (d *Generic) GetCompactRevision(ctx context.Context) (int64, error) {
 	return id, err
 }
 
+func (d *Generic) SetCompactRevision(ctx context.Context, expected, target int64) error {
+	logrus.Tracef("SETCOMPACTREVISION %v from %v", target, expected)
+	return checkCompactRevisionUpdate(d.execute(ctx, d.UpdateCompactSQL, target, expected))
+}
+
 func (d *Generic) Compact(ctx context.Context, from, to int64) (int64, error) {
 	logrus.Tracef("COMPACT %v => %v", from, to)
 	res, err := d.execute(ctx, d.CompactSQL, from, to, from, to-1)
