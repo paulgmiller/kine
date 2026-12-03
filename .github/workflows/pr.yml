@@ -1,43 +1,18 @@
-name: Pull Request
-on:
-  pull_request:
-    paths-ignore:
-      - "**.md"
-      - ".github/workflows/actionlint.yaml"
-  workflow_dispatch: {}
+name: Kine database CI timing
+run-name: Full database CI on bedbed5 and 9e70c31
+on: workflow_dispatch
+permissions:
+  contents: read
 
 jobs:
-  validate:
-    name: Validate
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout
-      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
-
-    - name: Setup Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: '1.26'
-
-    - name: Lint
-      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-      with:
-        version: v2.10
-        skip-cache: true
-
-    - name: Validate
-      run: ./scripts/validate
-      env:
-        SKIP_LINT: "true"
-
   build:
-    name: Build (${{ matrix.arch }}${{ matrix.cgo == '0' && '-nocgo' || '' }})
-    needs: validate
+    name: Build (${{ matrix.revision }}, ${{ matrix.arch }}${{ matrix.cgo == '0' && '-nocgo' || '' }})
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        arch: [amd64, arm64]
-        cgo: ["1", "0"]
+        arch: [amd64]
+        revision: [parent, changed]
+        cgo: ["1"]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
     - name: Set Suffix
@@ -45,6 +20,8 @@ jobs:
         echo "SUFFIX=${{ matrix.cgo == '0' && '-nocgo' || '' }}" >> "$GITHUB_ENV"
     - name: Checkout
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
+      with:
+        ref: ${{ matrix.revision == 'parent' && 'bedbed5a6d4ceefeb749d11554db991c116bdac3' || '9e70c315f811b7c0d264820bb4ba05e8ce2504b0' }}
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -90,26 +67,27 @@ jobs:
     - name: Upload Artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:
-        name: images-${{ matrix.arch }}${{ env.SUFFIX }}
+        name: images-${{ matrix.revision }}-${{ matrix.arch }}${{ env.SUFFIX }}
         path: ${{ runner.temp }}/kine*.tar
         if-no-files-found: error
         retention-days: 1
 
   docker:
-    name: Test ${{ matrix.test }} (${{ matrix.arch }})
+    name: Test ${{ matrix.test }} (${{ matrix.arch }}, ${{ matrix.revision }})
     needs: build
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
-        test: [sqlite, memory, litestream, mysql, postgres, cockroachdb, schema-migration, nats, nats-embedded, nats-socket, t4, t4-s3]
+        arch: [amd64]
+        revision: [parent, changed]
+        test: [postgres, cockroachdb]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
     - name: Download Artifacts
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
       with:
-        name: images-${{ matrix.arch }}
+        name: images-${{ matrix.revision }}-${{ matrix.arch }}
         path: ${{ runner.temp }}
 
     - name: Load Images
@@ -120,29 +98,3 @@ jobs:
     - name: Run Test
       run: |
         docker run --name run-test-${{ matrix.test }} --rm -v /var/run/docker.sock:/var/run/docker.sock -e TAG=latest rancher/kine-test:latest scripts/test ${{ matrix.test }}
-
-  docker-nocgo:
-    name: Test ${{ matrix.test }} (${{ matrix.arch }}-nocgo)
-    needs: build
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-        test: [sqlite, litestream]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    steps:
-    - name: Download Artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-      with:
-        name: images-${{ matrix.arch }}-nocgo
-        path: ${{ runner.temp }}
-
-    - name: Load Images
-      run: |
-        docker load --input ${{ runner.temp }}/kine-nocgo.tar
-        docker load --input ${{ runner.temp }}/kine-test-nocgo.tar
-
-    - name: Run Test
-      run: |
-        docker run --name run-test-${{ matrix.test }} --rm -v /var/run/docker.sock:/var/run/docker.sock -e TAG=latest-nocgo rancher/kine-test:latest-nocgo scripts/test ${{ matrix.test }}
