@@ -113,7 +113,7 @@ func (d *postgresDialect) Fill(ctx context.Context, revision int64) error {
 }
 
 func openDialect(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (*postgresDialect, error) {
-	config, err := prepareConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
+	config, err := ParseConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +276,8 @@ func createDBIfNotExist(ctx context.Context, config *pgx.ConnConfig, connector d
 	return nil
 }
 
-func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, error) {
+// ParseConfig builds the pgx configuration used by the PostgreSQL-wire driver.
+func ParseConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, error) {
 	if len(dataSourceName) == 0 {
 		dataSourceName = defaultDSN
 	} else {

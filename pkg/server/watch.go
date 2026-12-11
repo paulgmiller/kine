@@ -24,6 +24,9 @@ var invalidWatchID int64 = clientv3.InvalidWatchID
 var _ etcdserverpb.WatchServer = (*KVServerBridge)(nil)
 
 func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
+	if backend, ok := s.limited.backend.(rangeWatcher); ok {
+		return watchRanges(ws, backend, s.limited.notifyInterval)
+	}
 	id := atomic.AddInt64(&serverID, 1)
 	w := watcher{
 		id:       id,
