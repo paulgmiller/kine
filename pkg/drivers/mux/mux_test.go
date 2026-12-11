@@ -151,12 +151,12 @@ func TestConcurrentChildOpen(t *testing.T) {
 		const readers = 16
 		results := make(chan error, readers)
 		get := func(ctx context.Context, name string) {
-			_, err := b.ResolveBackend(ctx, "/registry/"+name+"/a", "")
+			_, err := b.resolveBackend(ctx, "/registry/"+name+"/a", "")
 			results <- err
 		}
 		go get(ctx, "pods")
 		synctest.Wait()
-		if got, err := b.ResolveBackend(ctx, server.HealthKey, ""); got != db || err != nil {
+		if got, err := b.resolveBackend(ctx, server.HealthKey, ""); got != db || err != nil {
 			t.Fatalf("ready child during open: %v, %v", got, err)
 		}
 		if size, err := b.DbSize(ctx); err != nil || size != 42 {
@@ -164,7 +164,7 @@ func TestConcurrentChildOpen(t *testing.T) {
 		}
 		waiting, cancel := context.WithCancel(ctx)
 		queued := make(chan error, 1)
-		go func() { _, err := b.ResolveBackend(waiting, "/registry/secrets/a", ""); queued <- err }()
+		go func() { _, err := b.resolveBackend(waiting, "/registry/secrets/a", ""); queued <- err }()
 		synctest.Wait()
 		cancel()
 		close(release)

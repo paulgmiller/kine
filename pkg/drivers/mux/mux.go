@@ -92,7 +92,7 @@ func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config
 	return db, nil
 }
 
-func (b *backend) ResolveBackend(_ context.Context, key, end string) (server.Backend, error) {
+func (b *backend) resolveBackend(_ context.Context, key, end string) (server.Backend, error) {
 	name, err := route(key, end)
 	if err != nil {
 		return nil, err
@@ -103,7 +103,14 @@ func (b *backend) ResolveBackend(_ context.Context, key, end string) (server.Bac
 func (b *backend) Compact(context.Context, int64) (int64, error)  { return 0, unscoped }
 func (b *backend) CurrentRevision(context.Context) (int64, error) { return 0, unscoped }
 
-// The etcd watch bridge resolves the request range and watches that child directly.
+func (b *backend) WatchRange(ctx context.Context, key, end string, revision int64) (server.WatchResult, error) {
+	db, err := b.resolveBackend(ctx, key, end)
+	if err != nil {
+		return server.WatchResult{}, err
+	}
+	return db.Watch(ctx, revision), nil
+}
+
 func (b *backend) Watch(context.Context, int64) server.WatchResult {
 	events := make(chan server.EventBatch)
 	close(events)
@@ -129,7 +136,7 @@ func (b *backend) DbSize(ctx context.Context) (int64, error) {
 }
 
 func (b *backend) Get(ctx context.Context, key string, revision int64, keysOnly bool) (int64, *server.KeyValue, error) {
-	db, err := b.ResolveBackend(ctx, key, "")
+	db, err := b.resolveBackend(ctx, key, "")
 	if err != nil {
 		return 0, nil, err
 	}
@@ -137,7 +144,7 @@ func (b *backend) Get(ctx context.Context, key string, revision int64, keysOnly 
 }
 
 func (b *backend) Create(ctx context.Context, key string, value []byte, lease int64) (int64, error) {
-	db, err := b.ResolveBackend(ctx, key, "")
+	db, err := b.resolveBackend(ctx, key, "")
 	if err != nil {
 		return 0, err
 	}
@@ -145,7 +152,7 @@ func (b *backend) Create(ctx context.Context, key string, value []byte, lease in
 }
 
 func (b *backend) Update(ctx context.Context, key string, value []byte, revision int64, lease int64) (int64, *server.KeyValue, bool, error) {
-	db, err := b.ResolveBackend(ctx, key, "")
+	db, err := b.resolveBackend(ctx, key, "")
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -153,7 +160,7 @@ func (b *backend) Update(ctx context.Context, key string, value []byte, revision
 }
 
 func (b *backend) Delete(ctx context.Context, key string, revision int64) (int64, *server.KeyValue, bool, error) {
-	db, err := b.ResolveBackend(ctx, key, "")
+	db, err := b.resolveBackend(ctx, key, "")
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -161,7 +168,7 @@ func (b *backend) Delete(ctx context.Context, key string, revision int64) (int64
 }
 
 func (b *backend) Count(ctx context.Context, key string, end string, revision int64) (int64, int64, error) {
-	db, err := b.ResolveBackend(ctx, key, end)
+	db, err := b.resolveBackend(ctx, key, end)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -169,7 +176,7 @@ func (b *backend) Count(ctx context.Context, key string, end string, revision in
 }
 
 func (b *backend) List(ctx context.Context, key string, end string, limit int64, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
-	db, err := b.ResolveBackend(ctx, key, end)
+	db, err := b.resolveBackend(ctx, key, end)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -177,7 +184,7 @@ func (b *backend) List(ctx context.Context, key string, end string, limit int64,
 }
 
 func (b *backend) ListStream(ctx context.Context, key string, end string, limit int64, revision int64, keysOnly bool) server.ListResult {
-	db, err := b.ResolveBackend(ctx, key, end)
+	db, err := b.resolveBackend(ctx, key, end)
 	if err != nil {
 		kvs := make(chan *server.KeyValue)
 		close(kvs)
