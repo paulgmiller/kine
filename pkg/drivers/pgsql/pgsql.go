@@ -193,7 +193,6 @@ func openDialect(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (
 	}
 
 	if isCockroach {
-		dialect.GetSizeSQL = query.New(`SELECT COALESCE(SUM(range_size), 0)::INT8 FROM [SHOW RANGES FROM TABLE kine WITH DETAILS]`, opts, "GetSize")
 		// At SERIALIZABLE, CockroachDB can reject a batch at commit if its timestamp advances
 		// and concurrent writes max(id) or it has too many reads to replay (#850).
 		// READ COMMITTED avoids that read refresh, and the FOR UPDATE lock serializes compactors.

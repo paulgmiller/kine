@@ -104,9 +104,6 @@ func TestCockroach(t *testing.T) {
 	if _, err := c.Get(ctx, "/registry/", clientv3.WithPrefix()); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("cross range: %v", err)
 	}
-	if _, err := c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(pod), "=", podRev)).Then(clientv3.OpPut(event, "wrong")).Else(clientv3.OpGet(pod)).Commit(); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("cross-database transaction: %v", err)
-	}
 	// Explicitly compact the events database through a dedicated child endpoint.
 	direct, closeDirect := connect(strings.Replace(template, "{database}", "events", 1))
 	if _, err := direct.Compact(ctx, eventRev-1); err != nil {

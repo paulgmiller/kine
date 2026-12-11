@@ -21,13 +21,6 @@ func (l *LimitedServer) Range(ctx context.Context, r *etcdserverpb.RangeRequest)
 }
 
 func (l *LimitedServer) Txn(ctx context.Context, txn *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
-	if v, ok := l.backend.(interface {
-		ValidateTxn(*etcdserverpb.TxnRequest) error
-	}); ok {
-		if err := v.ValidateTxn(txn); err != nil {
-			return nil, err
-		}
-	}
 	if put := isCreate(txn); put != nil {
 		return l.create(ctx, put)
 	}
