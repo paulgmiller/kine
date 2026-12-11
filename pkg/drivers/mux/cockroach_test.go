@@ -2,6 +2,7 @@ package mux_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/k3s-io/kine/pkg/endpoint"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,7 +29,7 @@ func TestCockroach(t *testing.T) {
 	connect := func(dsn string) (*clientv3.Client, func()) {
 		run, stop := context.WithCancel(ctx)
 		wg := new(sync.WaitGroup)
-		ep, err := endpoint.Listen(run, endpoint.Config{Endpoint: dsn, Listener: "tcp://127.0.0.1:0", WaitGroup: wg, PollInterval: 20 * time.Millisecond, NotifyInterval: 100 * time.Millisecond, CompactTimeout: 5 * time.Second, CompactBatchSize: 1000, PollBatchSize: 100})
+		ep, err := endpoint.Listen(run, endpoint.Config{Endpoint: dsn, Listener: "tcp://127.0.0.1:0", WaitGroup: wg, PollInterval: 20 * time.Millisecond, NotifyInterval: 100 * time.Millisecond, CompactTimeout: 5 * time.Second, CompactBatchSize: 1000, CompactMinRetain: 3, PollBatchSize: 100})
 		if err != nil {
 			stop()
 			t.Fatal(err)
@@ -104,15 +106,11 @@ func TestCockroach(t *testing.T) {
 	if _, err := c.Get(ctx, "/registry/", clientv3.WithPrefix()); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("cross range: %v", err)
 	}
-	// Explicitly compact the events database through a dedicated child endpoint.
-	direct, closeDirect := connect(strings.Replace(template, "{database}", "events", 1))
-	if _, err := direct.Compact(ctx, eventRev-1); err != nil {
-		t.Fatal(err)
+	// The requested pod revision is too low to compact this events revision.
+	// Only a tick using the events database's own revision can make it unreadable.
+	if _, err := c.Get(ctx, event, clientv3.WithRev(eventRev-4)); !errors.Is(err, rpctypes.ErrCompacted) {
+		t.Fatalf("events history after mux tick: %v", err)
 	}
-	if _, err := direct.Get(ctx, event, clientv3.WithRev(eventRev-2)); err == nil {
-		t.Fatal("events history still readable after compaction")
-	}
-	closeDirect()
 	if _, err := c.Get(ctx, pod, clientv3.WithRev(podRev)); err != nil {
 		t.Fatalf("pod history after event compaction: %v", err)
 	}

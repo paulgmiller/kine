@@ -3,6 +3,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -100,7 +102,24 @@ func (b *backend) resolveBackend(_ context.Context, key, end string) (server.Bac
 	return b.children.GetOrCreate(shorten(name, b.nameLimit))
 }
 
-func (b *backend) Compact(context.Context, int64) (int64, error)  { return 0, unscoped }
+// Compact uses the request as a maintenance tick. Its revision has no meaning across children.
+func (b *backend) Compact(ctx context.Context, _ int64) (int64, error) {
+	for db := range b.children.Values() {
+		if ctx.Err() != nil {
+			break
+		}
+		revision, err := db.CurrentRevision(ctx)
+		if err != nil {
+			logrus.WithError(err).Warn("Could not read mux child revision for compaction")
+			continue
+		}
+		if _, err := db.Compact(ctx, revision); err != nil && !errors.Is(err, server.ErrCompacted) {
+			logrus.WithError(err).Warnf("Could not compact mux child at revision %d", revision)
+		}
+	}
+	return 0, unscoped
+}
+
 func (b *backend) CurrentRevision(context.Context) (int64, error) { return 0, unscoped }
 
 func (b *backend) WatchRange(ctx context.Context, key, end string, revision int64) (server.WatchResult, error) {

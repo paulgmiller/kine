@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 
 	"github.com/k3s-io/kine/pkg/drivers"
+	"github.com/k3s-io/kine/pkg/drivers/mux/internal/lazymap"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -73,6 +74,55 @@ type testChild struct{ server.Backend }
 
 func (*testChild) Start(context.Context) error           { return nil }
 func (*testChild) DbSize(context.Context) (int64, error) { return 42, nil }
+
+type compactChild struct {
+	server.Backend
+	revision            int64
+	readErr, compactErr error
+	targets             []int64
+}
+
+func (c *compactChild) CurrentRevision(context.Context) (int64, error) {
+	return c.revision, c.readErr
+}
+
+func (c *compactChild) Compact(_ context.Context, rev int64) (int64, error) {
+	c.targets = append(c.targets, rev)
+	return c.revision, c.compactErr
+}
+
+func TestCompactOpenChildren(t *testing.T) {
+	failed := errors.New("database unavailable")
+	children := map[string]*compactChild{
+		"pods":    {revision: 300},
+		"events":  {revision: 80, compactErr: server.ErrCompacted},
+		"secrets": {readErr: failed},
+		"nodes":   {revision: 12, compactErr: failed},
+	}
+	var wg sync.WaitGroup
+	ctx, stop := context.WithCancel(t.Context())
+	defer func() { stop(); wg.Wait() }()
+	b := &backend{children: lazymap.New(ctx, &wg, func(_ context.Context, name string) (server.Backend, error) {
+		return children[name], nil
+	})}
+	for name := range children {
+		if _, err := b.children.GetOrCreate(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rev, err := b.Compact(ctx, 999); rev != 0 || err != unscoped {
+		t.Fatalf("Compact returned %d, %v", rev, err)
+	}
+	for name, c := range children {
+		if c.readErr != nil {
+			if len(c.targets) != 0 {
+				t.Errorf("%s compacted after revision lookup failed", name)
+			}
+		} else if len(c.targets) != 1 || c.targets[0] != c.revision {
+			t.Errorf("%s compacted at %v, want [%d]", name, c.targets, c.revision)
+		}
+	}
+}
 
 func TestMuxLeaderElect(t *testing.T) {
 	var opens int

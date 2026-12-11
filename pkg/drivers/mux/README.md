@@ -26,11 +26,14 @@ nodes, services, endpoints, and CRD definitions) before switching replicas.
 Opening a child creates or opens its database without copying existing keys.
 
 A revision belongs to one database. Lists, watches, and single-key Kubernetes
-transactions must stay within that database. Cross-resource reads across
-databases and endpoint-wide manual compaction return an error. Configure
-kube-apiserver with `--etcd-compaction-interval=0` and set a positive Kine
-`--compact-interval` to compact each child's history independently. Kine's
-default automatic compaction interval is zero. Status sums the sizes reported
+transactions must stay within that database. Cross-database ranges return an error. A kube-apiserver compaction request
+triggers a best-effort pass over the databases open on the receiving replica.
+With Kine's default `--compact-interval=0`, each child compacts at its own
+current revision, subject to `--compact-min-retain`. With a positive interval,
+the child's periodic compactor handles cleanup. Mux returns `Unimplemented`
+to the caller because it cannot report endpoint-wide compaction. Kubernetes
+still sees one endpoint and writes one shared compaction marker before the RPC.
+Status sums the sizes reported
 by the databases opened on that replica.
 
 Run the public API integration test against a disposable CockroachDB cluster:
