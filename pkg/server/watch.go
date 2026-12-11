@@ -37,6 +37,10 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 			interval: s.limited.notifyInterval,
 		},
 	}
+	if resolver, ok := w.backend.(rangeBackendResolver); ok {
+		w.resolver = resolver
+		w.requests = make(map[int64]chan struct{})
+	}
 	defer w.Close()
 
 	logrus.Tracef("WATCH SERVER CREATE server=%d", w.id)
@@ -86,6 +90,9 @@ type revAt struct {
 }
 
 func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled bool, cancelReason string) error {
+	return s.send(watchId, revision, compactRevision, events, created, canceled, cancelReason, false)
+}
+func (s *server) send(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled bool, cancelReason string, requested bool) error {
 	s.Lock()
 	defer s.Unlock()
 	now := time.Now()
@@ -118,7 +125,7 @@ func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb
 				rev.t = now
 			}
 		} else if rev, ok := s.maxRev[watchId]; ok {
-			if !hasEvents && now.Sub(rev.t) < s.interval {
+			if !requested && !hasEvents && now.Sub(rev.t) < s.interval {
 				// watch will call Send even if all events have been filtered out, so that this function
 				// can track max seen revisions to determine if a watch is synced or not. This does mean
 				// that there is no way to tell the difference between a directed notification, and all
@@ -183,11 +190,17 @@ func (s *server) minRevision() int64 {
 	return minRev
 }
 
+type rangeBackendResolver interface {
+	ResolveBackend(context.Context, string, string) (Backend, error)
+}
+
 // watcher holds state for a single Watch StreamServer
 // Each StreamServer may have multiple watches over different keys; each watch has a globally unique ID
 // Individual watches may (at time of creation) opt in to receving periodic progress notifications,
 // which send a message with a header containing the current revision, but no events.
 type watcher struct {
+	resolver rangeBackendResolver
+	requests map[int64]chan struct{}
 	sync.RWMutex
 
 	id       int64
@@ -235,6 +248,21 @@ func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest
 		end = ""
 	}
 
+	db := w.backend
+	var request chan struct{}
+	if w.resolver != nil {
+		var err error
+		db, err = w.resolver.ResolveBackend(ctx, key, end)
+		if err != nil {
+			delete(w.watches, id)
+			cancel()
+			w.Unlock()
+			w.CancelEarly(ctx, err)
+			return
+		}
+		request = make(chan struct{}, 1)
+		w.requests[id] = request
+	}
 	var progressCh chan int64
 	if r.ProgressNotify {
 		progressCh = make(chan int64)
@@ -244,14 +272,14 @@ func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest
 	logrus.Tracef("WATCH CREATE server=%d, id=%d, key=%s, end=%s, revision=%d, progressNotify=%v, watchCount=%d", w.id, id, key, end, startRevision, r.ProgressNotify, len(w.watches))
 
 	w.wg.Add(1)
-	go w.watch(ctx, key, end, id, startRevision, progressCh)
+	go w.watch(ctx, db, request, key, end, id, startRevision, progressCh)
 }
 
-func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision int64, progressCh chan int64) {
+func (w *watcher) watch(ctx context.Context, db Backend, request <-chan struct{}, key, end string, id, startRevision int64, progressCh chan int64) {
 	defer logrus.Tracef("WATCH CLOSE server=%d, id=%d, key=%s, end=%s", w.id, id, key, end)
 	defer w.wg.Done()
 
-	wr := w.backend.Watch(ctx, startRevision)
+	wr := db.Watch(ctx, startRevision)
 	err := w.server.Send(id, wr.CurrentRevision, 0, nil, true, false, "")
 
 	// NOTE: this releases a lock taken in Create() that ensures that create
@@ -271,6 +299,8 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 		return
 	}
 
+	var delivered int64
+	var readyRequests <-chan struct{}
 	outer := true
 	for outer {
 		var revision int64
@@ -299,6 +329,17 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 			}
 			// get max revision from collected events
 			revision = batch.CurrentRev
+			delivered = max(delivered, revision)
+			if delivered > 0 {
+				readyRequests = request
+			}
+		case <-readyRequests:
+			// Only acknowledge batches this watch has already consumed.
+			if err := w.server.send(id, delivered, 0, nil, false, false, "", true); err != nil {
+				w.Cancel(id, 0, 0, err)
+				return
+			}
+			continue
 		case progressRev := <-progressCh:
 			// have been requested to send progress with no events
 			revision = progressRev
@@ -352,6 +393,7 @@ func (w *watcher) removeWatch(watchID int64) bool {
 		close(progressCh)
 		delete(w.progress, watchID)
 	}
+	delete(w.requests, watchID)
 	if cancel, ok := w.watches[watchID]; ok {
 		cancel()
 		delete(w.watches, watchID)
@@ -361,7 +403,11 @@ func (w *watcher) removeWatch(watchID int64) bool {
 }
 
 func (w *watcher) CancelEarly(ctx context.Context, earlyErr error) {
-	rev, err := w.backend.CurrentRevision(ctx)
+	var rev int64
+	var err error
+	if w.resolver == nil {
+		rev, err = w.backend.CurrentRevision(ctx)
+	}
 	if err != nil {
 		logrus.Warnf("Failed to get current revision for early watch cancel: %v", err)
 		return
@@ -415,6 +461,10 @@ func (w *watcher) Close() {
 // Ref: https://github.com/etcd-io/etcd/blob/v3.5.27/server/mvcc/watchable_store.go#L519-L523
 // Ref: https://github.com/kubernetes/kubernetes/blob/v1.35.1/staging/src/k8s.io/apiserver/pkg/storage/cacher/progress/watch_progress.go#L34-L36
 func (w *watcher) Progress(ctx context.Context) {
+	if w.resolver != nil {
+		w.requestScopedProgress(false)
+		return
+	}
 	logrus.Tracef("WATCH REQUEST PROGRESS server=%d", w.id)
 	if w.notify.CompareAndSwap(false, true) {
 		go w.ProgressAll(ctx)
@@ -450,6 +500,10 @@ func (w *watcher) ProgressAll(ctx context.Context) {
 
 // ProgressIfSynced sends a progress report on any channels that are synced.
 func (w *watcher) ProgressIfSynced(ctx context.Context) {
+	if w.resolver != nil {
+		w.requestScopedProgress(true)
+		return
+	}
 	logrus.Tracef("WATCH PROGRESS TICK server=%d", w.id)
 	if w.notify.Load() {
 		// Do not send direct progress to individual to watches if broadcast progress has been requested.
@@ -474,6 +528,22 @@ func (w *watcher) ProgressIfSynced(ctx context.Context) {
 			case progressCh <- rev:
 			default:
 			}
+		}
+	}
+}
+
+// Explicit progress requests cover all watches, including those that opted out
+// of periodic notifications. Independent databases cannot share a watermark.
+func (w *watcher) requestScopedProgress(periodic bool) {
+	w.RLock()
+	defer w.RUnlock()
+	for id, request := range w.requests {
+		if periodic && w.progress[id] == nil {
+			continue
+		}
+		select {
+		case request <- struct{}{}:
+		default:
 		}
 	}
 }

@@ -113,7 +113,7 @@ func (d *postgresDialect) Fill(ctx context.Context, revision int64) error {
 }
 
 func openDialect(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (*postgresDialect, error) {
-	config, err := prepareConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
+	config, err := ParseConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +193,7 @@ func openDialect(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (
 	}
 
 	if isCockroach {
+		dialect.GetSizeSQL = query.New(`SELECT COALESCE(SUM(range_size), 0)::INT8 FROM [SHOW RANGES FROM TABLE kine WITH DETAILS]`, opts, "GetSize")
 		// At SERIALIZABLE, CockroachDB can reject a batch at commit if its timestamp advances
 		// and concurrent writes max(id) or it has too many reads to replay (#850).
 		// READ COMMITTED avoids that read refresh, and the FOR UPDATE lock serializes compactors.
@@ -276,7 +277,8 @@ func createDBIfNotExist(ctx context.Context, config *pgx.ConnConfig, connector d
 	return nil
 }
 
-func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, error) {
+// ParseConfig builds the pgx configuration used by the PostgreSQL-wire driver.
+func ParseConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, error) {
 	if len(dataSourceName) == 0 {
 		dataSourceName = defaultDSN
 	} else {
