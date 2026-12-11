@@ -42,6 +42,25 @@ func TestRoute(t *testing.T) {
 	}
 }
 
+func TestMuxTemplates(t *testing.T) {
+	for _, template := range []string{"postgres://server/{database}", "postgresql://server/cluster_{database}?sslmode=require"} {
+		leader, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: template})
+		if err != nil || !leader {
+			t.Errorf("New(%q): leader=%t, err=%v", template, leader, err)
+		}
+	}
+	for _, template := range []string{
+		"mysql://server/{database}", "sqlite:///tmp/{database}.db", "postgres:/{database}",
+		"postgres://server/fixed", "postgres://server/fixed?application_name={database}",
+		"postgres://server/{database}_{database}", "postgres://server/{database}?dbname=fixed",
+		"postgres://server/schema/{database}", "postgres://server/" + strings.Repeat("x", 46) + "{database}",
+	} {
+		if _, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: template}); err == nil {
+			t.Errorf("New(%q) accepted invalid template", template)
+		}
+	}
+}
+
 func TestShorten(t *testing.T) {
 	prefix := strings.Repeat("a", 60)
 	a := shorten(prefix+"widgets", 30)
@@ -57,11 +76,11 @@ func (*testChild) DbSize(context.Context) (int64, error) { return 42, nil }
 
 func TestMuxLeaderElect(t *testing.T) {
 	var opens int
-	drivers.Register("mux-single-node-test", func(context.Context, *sync.WaitGroup, *drivers.Config) (bool, server.Backend, error) {
+	open := func(context.Context, *sync.WaitGroup, *drivers.Config) (server.Backend, error) {
 		opens++
-		return false, new(testChild), nil
-	})
-	leader, db, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: "mux-single-node-test://server/{database}"})
+		return new(testChild), nil
+	}
+	leader, db, err := newBackend(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: "postgres://server/{database}"}, open)
 	if err != nil || !leader || opens != 0 {
 		t.Fatalf("New: leaderElect=%t, opens=%d, err=%v", leader, opens, err)
 	}
@@ -76,16 +95,16 @@ func TestMuxLeaderElect(t *testing.T) {
 func TestStartFailsIfDefaultCannotOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed := errors.New("cannot open default")
-		drivers.Register("mux-failed-start-test", func(_ context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
+		open := func(_ context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (server.Backend, error) {
 			if cfg.DataSourceName != "server/default" {
 				t.Errorf("unexpected startup database %q", cfg.DataSourceName)
 			}
-			return false, nil, failed
-		})
+			return nil, failed
+		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var wg sync.WaitGroup
-		_, db, err := New(ctx, &wg, &drivers.Config{DataSourceName: "mux-failed-start-test://server/{database}"})
+		_, db, err := newBackend(ctx, &wg, &drivers.Config{DataSourceName: "postgres://server/{database}"}, open)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,25 +122,25 @@ func TestConcurrentChildOpen(t *testing.T) {
 		release := make(chan struct{})
 		failed := errors.New("open failed")
 		db := new(testChild)
-		drivers.Register("mux-concurrency-test", func(ctx context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
+		open := func(ctx context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (server.Backend, error) {
 			cfg.MetricsRegisterer.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_pool"}))
 			switch cfg.DataSourceName {
 			case "server/pods":
 				if opens.Add(1) == 1 {
 					<-release
-					return false, nil, failed
+					return nil, failed
 				}
 			case "server/events":
 				<-ctx.Done()
-				return false, nil, ctx.Err()
+				return nil, ctx.Err()
 			}
-			return false, db, nil
-		})
+			return db, nil
+		}
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
 		wg := new(sync.WaitGroup)
 		registry := prometheus.NewRegistry()
-		_, driver, err := New(ctx, wg, &drivers.Config{DataSourceName: "mux-concurrency-test://server/{database}", MetricsRegisterer: registry})
+		_, driver, err := newBackend(ctx, wg, &drivers.Config{DataSourceName: "postgres://server/{database}", MetricsRegisterer: registry}, open)
 		if err != nil {
 			t.Fatal(err)
 		}

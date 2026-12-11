@@ -7,12 +7,13 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/k3s-io/kine/pkg/drivers"
 	"github.com/k3s-io/kine/pkg/drivers/pgsql"
-	"github.com/k3s-io/kine/pkg/util"
+	"github.com/k3s-io/kine/pkg/server"
 )
 
 var dbName = regexp.MustCompile("^[a-z0-9_]+$")
@@ -22,22 +23,40 @@ func postgresNameLimit(template string) (int, error) {
 	if err != nil {
 		return 0, errors.New("invalid mux PostgreSQL endpoint")
 	}
+	// MySQL and Vitess could be added once there is a use case for their provisioning model.
+	if !strings.HasPrefix(template, "postgres://") && !strings.HasPrefix(template, "postgresql://") {
+		return 0, errors.New("mux requires a postgres:// or postgresql:// database template")
+	}
 	if u.Query().Has("database") || u.Query().Has("dbname") {
 		return 0, errors.New("mux database must be selected in the URL path")
 	}
+	if strings.Count(template, token) != 1 || !strings.Contains(u.RawPath, token) {
+		return 0, errors.New("mux requires one literal {database} placeholder in the database name")
+	}
 	path := strings.TrimPrefix(u.Path, "/")
-	if !strings.Contains(path, token) || !dbName.MatchString(strings.Replace(path, token, "x", 1)) {
+	if !dbName.MatchString(strings.Replace(path, token, "x", 1)) {
 		return 0, errors.New("invalid mux database name template")
 	}
-	return 63 - len(strings.Replace(path, token, "", 1)), nil
+	limit := 63 - (len(path) - len(token))
+	if limit < 18 {
+		return 0, errors.New("mux database template must leave 18 characters for the resource name")
+	}
+	return limit, nil
 }
 
-func ensurePostgres(ctx context.Context, cfg drivers.Config) error {
-	_, dsn := util.SchemeAndAddress(cfg.Endpoint)
-	config, err := pgsql.ParseConfig(dsn, cfg.BackendTLSConfig)
+func openPostgres(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (server.Backend, error) {
+	config, err := pgsql.ParseConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
 	if err != nil {
-		return errors.New("invalid child PostgreSQL connection configuration")
+		return nil, errors.New("invalid child PostgreSQL connection configuration")
 	}
+	if err := ensurePostgres(ctx, config); err != nil {
+		return nil, err
+	}
+	_, db, err := pgsql.New(ctx, wg, cfg)
+	return db, err
+}
+
+func ensurePostgres(ctx context.Context, config *pgx.ConnConfig) error {
 	target := config.Database
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err == nil {

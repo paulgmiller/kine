@@ -1,17 +1,15 @@
 # Kubernetes resource multiplexing
 
-Set the Kine endpoint to a template such as
+Mux supports PostgreSQL and CockroachDB through the PostgreSQL driver. Use a
+`postgres://` or `postgresql://` child template. For example, on CockroachDB set the Kine endpoint to
 `mux://postgres://kine@roach:26257/cluster1_{database}?sslmode=verify-full&serial_normalization=sql_sequence`.
 The mux opens `default` at startup and returns an error if it cannot open it.
 Resource databases open on first use. One goroutine opens them sequentially. Requests for
-already-open databases can proceed while another database opens. It reports leader election enabled to K3s for every child driver.
+already-open databases can proceed while another database opens. It reports leader election enabled to K3s.
 Multiple control-plane servers must share the same backing data, including the
-Kubernetes Lease objects used for election. Pool and compaction settings apply to **each** child. On CockroachDB,
-give the login CREATEDB or pre-create the databases and grant schema and data
-access. PostgreSQL and MySQL can use database-name templates. SQLite can use a
-filename or directory template such as `mux://sqlite:///mnt/kine/{database}/state.db`;
-create or mount the parent directories before starting Kine. CockroachDB is the
-engine covered by the integration test.
+Kubernetes Lease objects used for election. Pool and compaction settings apply to **each** child. Give the login
+CREATEDB or pre-create the databases and grant schema and data access.
+The integration test runs against CockroachDB.
 
 Database names follow the storage key under `/registry/`. For example, pods use
 `cluster1_pods` and nodes use `cluster1_minions`. A dotted first segment is an

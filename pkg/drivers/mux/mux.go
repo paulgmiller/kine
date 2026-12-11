@@ -3,7 +3,6 @@ package mux
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -30,40 +29,18 @@ type backend struct {
 }
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
-	template := cfg.DataSourceName
-	scheme, address := util.SchemeAndAddress(template)
-	path, _, _ := strings.Cut(address, "?")
-	if scheme == "" || scheme == "mux" || scheme == "split" || scheme == "http" || scheme == "https" {
-		return false, nil, errors.New("mux requires a child database driver")
-	}
-	if _, ok := drivers.Get(scheme); !ok {
-		return false, nil, drivers.ErrUnknownDriver
-	}
-	if scheme != "sqlite" && scheme != "litestream" {
-		pos := strings.LastIndexByte(path, '/')
-		if pos < 0 {
-			return false, nil, errors.New("mux requires a database name")
-		}
-		path = path[pos+1:]
-	}
-	if strings.Count(template, token) != 1 || !strings.Contains(path, token) {
-		return false, nil, errors.New("mux requires one {database} placeholder in the database name or file path")
-	}
-	limit := 63
-	if scheme == "mysql" {
-		limit = 64 - len(strings.Replace(path, token, "", 1))
-	}
-	if scheme == "postgres" || scheme == "postgresql" {
-		var err error
-		limit, err = postgresNameLimit(template)
-		if err != nil {
-			return false, nil, err
-		}
-	}
-	if limit < 18 {
-		return false, nil, errors.New("mux database template must leave 18 characters for the resource name")
+	return newBackend(ctx, wg, cfg, openPostgres)
+}
+
+type databaseOpener func(context.Context, *sync.WaitGroup, *drivers.Config) (server.Backend, error)
+
+func newBackend(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config, open databaseOpener) (bool, server.Backend, error) {
+	limit, err := postgresNameLimit(cfg.DataSourceName)
+	if err != nil {
+		return false, nil, err
 	}
 	childConfig := *cfg
+	childConfig.Scheme, childConfig.DataSourceName = util.SchemeAndAddress(cfg.DataSourceName)
 	if cfg.MetricsRegisterer != nil {
 		pools := prometheus.NewRegistry()
 		if err := cfg.MetricsRegisterer.Register(pools); err != nil {
@@ -73,11 +50,10 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	}
 	b := &backend{nameLimit: limit}
 	b.children = lazymap.New(ctx, wg, func(ctx context.Context, name string) (server.Backend, error) {
-		return openDatabase(ctx, wg, childConfig, name)
+		return openDatabase(ctx, wg, childConfig, name, open)
 	})
-	// Multiple K3s servers can share a mux deployment. Keep component leader
-	// election enabled regardless of the child driver's single-server default.
-	return true /*electleader*/, b, nil
+	// Multiple K3s servers can share these databases and require leader election.
+	return true, b, nil
 }
 
 func (b *backend) Start(_ context.Context) error {
@@ -85,8 +61,9 @@ func (b *backend) Start(_ context.Context) error {
 	return err
 }
 
-func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config, name string) (_ server.Backend, err error) {
-	cfg.Endpoint = strings.Replace(cfg.DataSourceName, token, name, 1)
+func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config, name string, open databaseOpener) (_ server.Backend, err error) {
+	cfg.DataSourceName = strings.Replace(cfg.DataSourceName, token, name, 1)
+	cfg.Endpoint = cfg.Scheme + "://" + cfg.DataSourceName
 	// Publish pool metrics only after successful initialization so a failed
 	// attempt can be retried without registering the same collector twice.
 	pools := cfg.MetricsRegisterer
@@ -102,16 +79,7 @@ func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config
 			cancel()
 		}
 	}()
-	scheme, _ := util.SchemeAndAddress(cfg.Endpoint)
-	if scheme == "postgres" || scheme == "postgresql" {
-		if err := ensurePostgres(ctx, cfg); err != nil {
-			return nil, fmt.Errorf("open mux database %s: %w", name, err)
-		}
-	}
-	_, db, err := drivers.New(ctx, wg, &cfg)
-	if err == nil && db == nil {
-		err = errors.New("driver did not return a backend")
-	}
+	db, err := open(ctx, wg, &cfg)
 	if err == nil {
 		err = db.Start(ctx)
 	}
