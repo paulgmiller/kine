@@ -24,6 +24,9 @@ var invalidWatchID int64 = clientv3.InvalidWatchID
 var _ etcdserverpb.WatchServer = (*KVServerBridge)(nil)
 
 func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
+	if backend, ok := s.limited.backend.(rangeWatcher); ok {
+		return watchRanges(ws, backend, s.limited.notifyInterval)
+	}
 	id := atomic.AddInt64(&serverID, 1)
 	w := watcher{
 		id:       id,
@@ -37,7 +40,6 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 			interval: s.limited.notifyInterval,
 		},
 	}
-	w.keyed, _ = w.backend.(rangeWatcher)
 	defer w.Close()
 
 	logrus.Tracef("WATCH SERVER CREATE server=%d", w.id)
@@ -82,18 +84,13 @@ type server struct {
 }
 
 type revAt struct {
-	pendingProgress bool
-	r               int64
-	t               time.Time
+	r int64
+	t time.Time
 }
 
 func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled bool, cancelReason string) error {
 	s.Lock()
 	defer s.Unlock()
-	return s.sendLocked(watchId, revision, compactRevision, events, created, canceled, cancelReason)
-}
-
-func (s *server) sendLocked(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled bool, cancelReason string) error {
 	now := time.Now()
 	if watchId != invalidWatchID && created {
 		// Watch created, start tracking
@@ -196,8 +193,6 @@ func (s *server) minRevision() int64 {
 type watcher struct {
 	sync.RWMutex
 
-	keyed rangeWatcher
-
 	id       int64
 	wg       sync.WaitGroup
 	backend  Backend
@@ -259,14 +254,8 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 	defer logrus.Tracef("WATCH CLOSE server=%d, id=%d, key=%s, end=%s", w.id, id, key, end)
 	defer w.wg.Done()
 
-	wr, err := w.openWatch(ctx, key, end, startRevision)
-	if err != nil {
-		w.CancelEarly(ctx, err)
-		w.Unlock()
-		w.removeWatch(id)
-		return
-	}
-	err = w.server.Send(id, wr.CurrentRevision, 0, nil, true, false, "")
+	wr := w.backend.Watch(ctx, startRevision)
+	err := w.server.Send(id, wr.CurrentRevision, 0, nil, true, false, "")
 
 	// NOTE: this releases a lock taken in Create() that ensures that create
 	// requests and responses are processed sequentially.
@@ -321,9 +310,10 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 		// send response - note that there are no events if this is a progress notification.
 		// only send with no events if the watcher has requested progress notifications.
 		events := toEvents(key, end, startRevision, batch)
-		if err := w.sendBatch(id, revision, events, progressCh != nil); err != nil {
-			w.Cancel(id, 0, 0, err)
-			return
+		if progressCh != nil || len(events) > 0 {
+			if err := w.server.Send(id, revision, 0, events, false, false, ""); err != nil {
+				w.Cancel(id, 0, 0, err)
+			}
 		}
 	}
 
@@ -374,15 +364,13 @@ func (w *watcher) removeWatch(watchID int64) bool {
 }
 
 func (w *watcher) CancelEarly(ctx context.Context, earlyErr error) {
-	var rev int64
-	if w.keyed == nil {
-		var err error
-		if rev, err = w.backend.CurrentRevision(ctx); err != nil {
-			logrus.Warnf("Failed to get current revision for early watch cancel: %v", err)
-			return
-		}
+	rev, err := w.backend.CurrentRevision(ctx)
+	if err != nil {
+		logrus.Warnf("Failed to get current revision for early watch cancel: %v", err)
+		return
 	}
-	err := w.server.Send(invalidWatchID, rev, 0, nil, true, true, earlyErr.Error())
+
+	err = w.server.Send(invalidWatchID, rev, 0, nil, true, true, earlyErr.Error())
 
 	if err != nil && !clientv3.IsConnCanceled(err) {
 		logrus.Errorf("WATCH Failed to send early cancel response for server=%d: %v", w.id, err)
@@ -430,10 +418,6 @@ func (w *watcher) Close() {
 // Ref: https://github.com/etcd-io/etcd/blob/v3.5.27/server/mvcc/watchable_store.go#L519-L523
 // Ref: https://github.com/kubernetes/kubernetes/blob/v1.35.1/staging/src/k8s.io/apiserver/pkg/storage/cacher/progress/watch_progress.go#L34-L36
 func (w *watcher) Progress(ctx context.Context) {
-	if w.keyed != nil {
-		w.rangeProgress(false)
-		return
-	}
 	logrus.Tracef("WATCH REQUEST PROGRESS server=%d", w.id)
 	if w.notify.CompareAndSwap(false, true) {
 		go w.ProgressAll(ctx)
@@ -469,10 +453,6 @@ func (w *watcher) ProgressAll(ctx context.Context) {
 
 // ProgressIfSynced sends a progress report on any channels that are synced.
 func (w *watcher) ProgressIfSynced(ctx context.Context) {
-	if w.keyed != nil {
-		w.rangeProgress(true)
-		return
-	}
 	logrus.Tracef("WATCH PROGRESS TICK server=%d", w.id)
 	if w.notify.Load() {
 		// Do not send direct progress to individual to watches if broadcast progress has been requested.

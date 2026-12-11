@@ -3,8 +3,8 @@ package server
 import (
 	"testing"
 
+	"context"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
 type recordingWatchStream struct {
@@ -17,24 +17,35 @@ func (s *recordingWatchStream) Send(r *etcdserverpb.WatchResponse) error {
 	return nil
 }
 
-type testRangeWatcher struct{ rangeWatcher }
+type replayBackend struct{ result WatchResult }
+
+func (b replayBackend) WatchRange(context.Context, string, string, int64) (WatchResult, error) {
+	return b.result, nil
+}
 
 func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	stream := new(recordingWatchStream)
-	s := &server{ws: stream, maxRev: make(map[int64]*revAt)}
-	w := &watcher{server: s, keyed: testRangeWatcher{}}
-	const id = 7
-	if err := s.Send(id, 20, 0, nil, true, false, ""); err != nil {
+	s := rangeStream{stream, make(map[int64]*rangeWatch)}
+	backend := replayBackend{WatchResult{CurrentRevision: 20, Eventc: make(chan EventBatch)}}
+	w, wr, err := openRange(t.Context(), backend, &etcdserverpb.WatchCreateRequest{Key: []byte("pod")})
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer w.cancel()
+	if err := s.create(rangeRequest{watch: w, result: wr}, make(chan rangeBatch)); err != nil {
+		t.Fatal(err)
+	}
+	id := stream.sent[0].WatchId
 
 	// The database is at 20, but the client still needs the historical events.
-	w.rangeProgress(false)
+	if err := s.progress(false, 0); err != nil {
+		t.Fatal(err)
+	}
 	if len(stream.sent) != 1 {
 		t.Fatal("reported progress before replay")
 	}
-	events := []*mvccpb.Event{{Kv: &mvccpb.KeyValue{ModRevision: 10}}}
-	if err := w.sendBatch(id, 10, events, false); err != nil {
+	events := []*Event{{Create: true, KV: &KeyValue{Key: "pod", ModRevision: 10}}}
+	if err := s.deliver(rangeBatch{id: id, batch: EventBatch{CurrentRev: 10, Events: events}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(stream.sent) != 3 || len(stream.sent[1].Events) != 1 || stream.sent[2].Header.Revision != 10 || len(stream.sent[2].Events) != 0 {
@@ -42,15 +53,42 @@ func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	}
 
 	// A later batch only contains keys outside this watch.
-	if err := w.sendBatch(id, 15, nil, false); err != nil {
+	if err := s.deliver(rangeBatch{id: id, batch: EventBatch{CurrentRev: 15}}); err != nil {
 		t.Fatal(err)
 	}
-	w.rangeProgress(true)
+	if err := s.progress(true, 0); err != nil {
+		t.Fatal(err)
+	}
 	if len(stream.sent) != 3 {
 		t.Fatal("sent unsolicited progress")
 	}
-	w.rangeProgress(false)
+	if err := s.progress(false, 0); err != nil {
+		t.Fatal(err)
+	}
 	if len(stream.sent) != 4 || stream.sent[3].WatchId != id || stream.sent[3].Header.Revision != 15 {
 		t.Fatalf("expected directed progress at 15, got %v", stream.sent)
+	}
+}
+
+func TestRangeWatchCompactedOnCreate(t *testing.T) {
+	stream := new(recordingWatchStream)
+	s := rangeStream{stream, make(map[int64]*rangeWatch)}
+	backend := replayBackend{WatchResult{CurrentRevision: 20, CompactRevision: 10}}
+	w, wr, err := openRange(t.Context(), backend, &etcdserverpb.WatchCreateRequest{Key: []byte("pod"), StartRevision: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.create(rangeRequest{watch: w, result: wr}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(stream.sent) != 2 || !stream.sent[0].Created {
+		t.Fatalf("expected create followed by cancellation, got %v", stream.sent)
+	}
+	canceled := stream.sent[1]
+	if !canceled.Canceled || canceled.WatchId != stream.sent[0].WatchId || canceled.Header.Revision != 20 || canceled.CompactRevision != 10 {
+		t.Fatalf("unexpected compaction response: %v", canceled)
+	}
+	if len(s.watches) != 0 || w.ctx.Err() == nil {
+		t.Fatal("compacted watch is still active")
 	}
 }
