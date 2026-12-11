@@ -11,6 +11,7 @@ import (
 
 	"github.com/k3s-io/kine/pkg/drivers"
 	"github.com/k3s-io/kine/pkg/server"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestRoute(t *testing.T) {
@@ -54,63 +55,142 @@ type testChild struct{ server.Backend }
 func (*testChild) Start(context.Context) error           { return nil }
 func (*testChild) DbSize(context.Context) (int64, error) { return 42, nil }
 
+func TestMuxLeaderElect(t *testing.T) {
+	var opens int
+	drivers.Register("mux-single-node-test", func(context.Context, *sync.WaitGroup, *drivers.Config) (bool, server.Backend, error) {
+		opens++
+		return false, new(testChild), nil
+	})
+	leader, db, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: "mux-single-node-test://server/{database}"})
+	if err != nil || !leader || opens != 0 {
+		t.Fatalf("New: leaderElect=%t, opens=%d, err=%v", leader, opens, err)
+	}
+	if err := db.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if opens != 1 {
+		t.Fatalf("Start opened %d children, want one", opens)
+	}
+}
+
+func TestStartFailsIfDefaultCannotOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := errors.New("cannot open default")
+		drivers.Register("mux-failed-start-test", func(_ context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
+			if cfg.DataSourceName != "server/default" {
+				t.Errorf("unexpected startup database %q", cfg.DataSourceName)
+			}
+			return false, nil, failed
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var wg sync.WaitGroup
+		_, db, err := New(ctx, &wg, &drivers.Config{DataSourceName: "mux-failed-start-test://server/{database}"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Start(ctx); !errors.Is(err, failed) {
+			t.Fatalf("Start returned %v", err)
+		}
+		cancel() // endpoint.Listen cancels the backend context on startup errors.
+		wg.Wait()
+	})
+}
+
 func TestConcurrentChildOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var opens atomic.Int32
 		release := make(chan struct{})
 		failed := errors.New("open failed")
 		db := new(testChild)
-		drivers.Register("mux-concurrency-test", func(context.Context, *sync.WaitGroup, *drivers.Config) (bool, server.Backend, error) {
-			if opens.Add(1) == 1 {
-				<-release
-				return false, nil, failed
+		drivers.Register("mux-concurrency-test", func(ctx context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
+			cfg.MetricsRegisterer.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_pool"}))
+			switch cfg.DataSourceName {
+			case "server/pods":
+				if opens.Add(1) == 1 {
+					<-release
+					return false, nil, failed
+				}
+			case "server/events":
+				<-ctx.Done()
+				return false, nil, ctx.Err()
 			}
 			return false, db, nil
 		})
-		ctx := t.Context()
-		b := &backend{ctx: ctx, wg: new(sync.WaitGroup), cfg: drivers.Config{DataSourceName: "mux-concurrency-test://{database}"}}
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		wg := new(sync.WaitGroup)
+		registry := prometheus.NewRegistry()
+		_, driver, err := New(ctx, wg, &drivers.Config{DataSourceName: "mux-concurrency-test://server/{database}", MetricsRegisterer: registry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := driver.(*backend)
+		if err := b.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 		const readers = 16
 		results := make(chan error, readers)
-		for range readers {
-			go func() { _, err := b.database(ctx, "pods"); results <- err }()
+		get := func(ctx context.Context, name string) {
+			_, err := b.ResolveBackend(ctx, "/registry/"+name+"/a", "")
+			results <- err
 		}
+		go get(ctx, "pods")
 		synctest.Wait()
-		if opens.Load() != 1 {
-			t.Fatalf("started %d opens", opens.Load())
+		if got, err := b.ResolveBackend(ctx, server.HealthKey, ""); got != db || err != nil {
+			t.Fatalf("ready child during open: %v, %v", got, err)
 		}
-		if size, err := b.DbSize(ctx); err != nil || size != 0 {
+		if size, err := b.DbSize(ctx); err != nil || size != 42 {
 			t.Fatalf("size during open: %d, %v", size, err)
 		}
-		canceled, cancel := context.WithCancel(ctx)
+		waiting, cancel := context.WithCancel(ctx)
+		queued := make(chan error, 1)
+		go func() { _, err := b.ResolveBackend(waiting, "/registry/secrets/a", ""); queued <- err }()
+		synctest.Wait()
 		cancel()
-		if _, err := b.database(canceled, "pods"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled wait: %v", err)
-		}
 		close(release)
-		for range readers {
-			if err := <-results; !errors.Is(err, failed) {
-				t.Fatalf("failed open: %v", err)
-			}
+		if err := <-results; !errors.Is(err, failed) {
+			t.Fatalf("failed open: %v", err)
+		}
+		if err := <-queued; err != nil {
+			t.Fatalf("open queued by canceled request: %v", err)
 		}
 		for range readers {
-			go func() {
-				got, err := b.database(ctx, "pods")
-				if err == nil && got != db {
-					err = errors.New("unexpected backend")
-				}
-				results <- err
-			}()
+			go get(ctx, "pods")
 		}
 		for range readers {
 			if err := <-results; err != nil {
 				t.Fatal(err)
 			}
 		}
+		families, err := registry.Gather()
+		if err != nil || len(families) != 1 || len(families[0].Metric) != 3 {
+			t.Fatalf("metrics after retry: %v, %v", families, err)
+		}
 		if opens.Load() != 2 {
-			t.Fatalf("started %d opens after retry", opens.Load())
+			t.Fatalf("pods opened %d times, want two attempts", opens.Load())
 		}
-		if size, err := b.DbSize(ctx); err != nil || size != 42 {
-			t.Fatalf("size after open: %d, %v", size, err)
+		// Cancel the requesting client after its open starts. The worker must
+		// continue to own that open and exit on service shutdown.
+		waiting, cancel = context.WithCancel(ctx)
+		go get(waiting, "events")
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-results:
+			t.Fatalf("open returned before service shutdown: %v", err)
+		default:
 		}
+		go get(context.Background(), "nodes")
+		synctest.Wait()
+		stop()
+		wg.Wait()
+		for range 2 {
+			if err := <-results; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter at shutdown: %v", err)
+			}
+		}
+
 	})
 }

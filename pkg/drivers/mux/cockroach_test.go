@@ -127,7 +127,7 @@ func TestCockroach(t *testing.T) {
 	}
 	wctx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
-	wp := c.Watch(wctx, pod, clientv3.WithRev(podRev))
+	wp := c.Watch(wctx, "/registry/pods/", clientv3.WithPrefix(), clientv3.WithRev(podRev))
 	we := c.Watch(wctx, event, clientv3.WithRev(eventRev+1), clientv3.WithCreatedNotify())
 	read := func(w clientv3.WatchChan) clientv3.WatchResponse {
 		select {

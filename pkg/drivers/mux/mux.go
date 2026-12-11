@@ -9,10 +9,10 @@ import (
 	"sync"
 
 	"github.com/k3s-io/kine/pkg/drivers"
+	"github.com/k3s-io/kine/pkg/drivers/mux/internal/lazymap"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -25,14 +25,8 @@ var crossRange = status.Error(codes.InvalidArgument, "range spans mux databases"
 func init() { drivers.Register("mux", New) }
 
 type backend struct {
-	nameLimit      int
-	cfg            drivers.Config
-	wg             *sync.WaitGroup
-	ctx            context.Context
-	children       sync.Map // string database name -> started server.Backend
-	opening        singleflight.Group
-	defaultBackend server.Backend
-	cancelDefault  context.CancelFunc
+	nameLimit int
+	children  *lazymap.Map[server.Backend]
 }
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
@@ -69,105 +63,79 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	if limit < 18 {
 		return false, nil, errors.New("mux database template must leave 18 characters for the resource name")
 	}
-	b := &backend{nameLimit: limit, cfg: *cfg, wg: wg, ctx: ctx}
-	db, leader, cancel, err := b.open("default", false)
-	if err != nil {
-		return false, nil, err
+	childConfig := *cfg
+	if cfg.MetricsRegisterer != nil {
+		pools := prometheus.NewRegistry()
+		if err := cfg.MetricsRegisterer.Register(pools); err != nil {
+			return false, nil, err
+		}
+		childConfig.MetricsRegisterer = pools
 	}
-	b.defaultBackend, b.cancelDefault = db, cancel
-	return leader, b, nil
+	b := &backend{nameLimit: limit}
+	b.children = lazymap.New(ctx, wg, func(ctx context.Context, name string) (server.Backend, error) {
+		return openDatabase(ctx, wg, childConfig, name)
+	})
+	// Multiple K3s servers can share a mux deployment. Keep component leader
+	// election enabled regardless of the child driver's single-server default.
+	return true /*electleader*/, b, nil
 }
 
-func (b *backend) Start(ctx context.Context) error {
-	if err := b.defaultBackend.Start(ctx); err != nil {
-		b.cancelDefault()
-		return err
-	}
-	b.children.Store("default", b.defaultBackend)
-	return nil
+func (b *backend) Start(_ context.Context) error {
+	_, err := b.children.GetOrCreate("default")
+	return err
 }
 
-func (b *backend) open(name string, start bool) (server.Backend, bool, context.CancelFunc, error) {
-	cfg := b.cfg
+func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config, name string) (_ server.Backend, err error) {
 	cfg.Endpoint = strings.Replace(cfg.DataSourceName, token, name, 1)
 	// Publish pool metrics only after successful initialization so a failed
 	// attempt can be retried without registering the same collector twice.
+	pools := cfg.MetricsRegisterer
 	var registry *prometheus.Registry
-	if cfg.MetricsRegisterer != nil {
+	if pools != nil {
 		registry = prometheus.NewRegistry()
-		cfg.MetricsRegisterer = registry
+		cfg.MetricsRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{"mux_database": name}, registry)
 	}
-	ctx, cancel := context.WithCancel(b.ctx)
+	ctx, cancel := context.WithCancel(parent)
+	// Successful children live until mux shutdown. Release failed attempts immediately.
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 	scheme, _ := util.SchemeAndAddress(cfg.Endpoint)
 	if scheme == "postgres" || scheme == "postgresql" {
 		if err := ensurePostgres(ctx, cfg); err != nil {
-			cancel()
-			return nil, false, nil, fmt.Errorf("open mux database %s: %w", name, err)
+			return nil, fmt.Errorf("open mux database %s: %w", name, err)
 		}
 	}
-	leader, db, err := drivers.New(ctx, b.wg, &cfg)
+	_, db, err := drivers.New(ctx, wg, &cfg)
 	if err == nil && db == nil {
 		err = errors.New("driver did not return a backend")
 	}
-	if err == nil && start {
+	if err == nil {
 		err = db.Start(ctx)
 	}
 	if err == nil && registry != nil {
-		err = prometheus.WrapRegistererWith(prometheus.Labels{"mux_database": name}, b.cfg.MetricsRegisterer).Register(registry)
+		err = pools.Register(registry)
 	}
 	if err != nil {
-		cancel()
-		return nil, false, nil, fmt.Errorf("open mux database %s: %w", name, err)
+		return nil, fmt.Errorf("open mux database %s: %w", name, err)
 	}
-	return db, leader, cancel, nil
+	return db, nil
 }
 
-func (b *backend) database(ctx context.Context, name string) (server.Backend, error) {
-	if db, ok := b.children.Load(name); ok {
-		return db.(server.Backend), nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// Register the work before the request can return on cancellation. Shutdown
-	// waits for the open even if every caller stops waiting for its result.
-	result := make(chan singleflight.Result, 1)
-	b.wg.Go(func() {
-		db, err, _ := b.opening.Do(name, func() (any, error) {
-			// A previous open may have finished since the caller's cache miss.
-			if cached, ok := b.children.Load(name); ok {
-				return cached, nil
-			}
-			db, _, _, err := b.open(name, true)
-			if err != nil {
-				return nil, err
-			}
-			b.children.Store(name, db)
-			return db, nil
-		})
-		result <- singleflight.Result{Val: db, Err: err}
-	})
-	select {
-	case r := <-result:
-		if r.Err != nil {
-			return nil, r.Err
-		}
-		return r.Val.(server.Backend), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (b *backend) ResolveBackend(ctx context.Context, key, end string) (server.Backend, error) {
+func (b *backend) ResolveBackend(_ context.Context, key, end string) (server.Backend, error) {
 	name, err := route(key, end)
 	if err != nil {
 		return nil, err
 	}
-	return b.database(ctx, shorten(name, b.nameLimit))
+	return b.children.GetOrCreate(shorten(name, b.nameLimit))
 }
 
 func (b *backend) Compact(context.Context, int64) (int64, error)  { return 0, unscoped }
 func (b *backend) CurrentRevision(context.Context) (int64, error) { return 0, unscoped }
+
+// The etcd watch bridge resolves the request range and watches that child directly.
 func (b *backend) Watch(context.Context, int64) server.WatchResult {
 	events := make(chan server.EventBatch)
 	close(events)
@@ -182,15 +150,12 @@ func failure(err error) <-chan error {
 
 func (b *backend) DbSize(ctx context.Context) (int64, error) {
 	var total int64
-	var err error
-	b.children.Range(func(_, entry any) bool {
-		var size int64
-		size, err = entry.(server.Backend).DbSize(ctx)
+	for db := range b.children.Values() {
+		size, err := db.DbSize(ctx)
+		if err != nil {
+			return 0, err
+		}
 		total += size
-		return err == nil
-	})
-	if err != nil {
-		return 0, err
 	}
 	return total, nil
 }
