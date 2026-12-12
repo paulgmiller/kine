@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $LABEL =~ ^cockroachdb-v([0-9]+)\.([0-9]+)(\.|$) ]] &&
+    (( BASH_REMATCH[1] < 26 || (BASH_REMATCH[1] == 26 && BASH_REMATCH[2] < 3) )); then
+    echo "Skipping size check for $LABEL: pg_total_relation_size requires CockroachDB 26.3 or later"
+    exit 0
+fi
+
+server=$(cat "$TEST_DIR/servers/1/metadata/name")
+docker exec "$server" kubectl get --raw /metrics | awk '
+    $1 ~ /^apiserver_storage_size_bytes(\{|$)/ {
+        found = 1
+        print
+        if ($2 + 0 <= 0) {
+            print "Expected a positive database size, got " $2 > "/dev/stderr"
+            exit 1
+        }
+    }
+    END {
+        if (!found) {
+            print "Missing apiserver_storage_size_bytes" > "/dev/stderr"
+            exit 1
+        }
+    }
+'

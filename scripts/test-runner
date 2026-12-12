@@ -12,5 +12,6 @@ test-setup
 provision-database $DB_ARGS
 start-test $@
 
+./scripts/test-db-size
 ./scripts/test-load
 ./scripts/test-conformance
