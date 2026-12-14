@@ -141,7 +141,11 @@ to how Kine creates objects or allocates revisions.
 
 Lists, individual watches and single-key Kubernetes transactions stay within
 one resource. Cross-resource ranges fail. Watches on a shared gRPC stream
-report progress independently. Never compare revisions across resources.
+report progress independently. For example, a progress request can report
+revision 800 for pods and 20 for secrets. Each reply identifies its watch and
+covers only revisions processed by that watch, including during replay.
+Never compare revisions across resources. See [watch.go](watch.go) for how
+mux handles subscriptions on a shared stream.
 
 Kubernetes writes a shared compaction marker in the default schema. Its
 compaction RPC triggers best-effort cleanup of resources open on that replica.
