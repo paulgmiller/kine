@@ -61,8 +61,11 @@ Several resources can share a node, and a hot resource can span nodes if
 the engine supports splitting it. Hydra leaves placement and rebalancing
 to the provider.
 
-The integration tests cover PostgreSQL and CockroachDB. The other entries
-are deployment candidates that still need compatibility testing.
+Mux currently accepts only PostgreSQL URLs. Integration tests cover
+PostgreSQL and CockroachDB. The other options below need compatibility
+testing or driver changes.
+
+### PostgreSQL
 
 | Option | How writes scale and what to check |
 | --- | --- |
@@ -71,11 +74,8 @@ are deployment candidates that still need compatibility testing.
 | [Azure PostgreSQL elastic clusters / Citus](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/tutorial-microservices) | For whole-schema placement, enable `citus.enable_schema_based_sharding` before provisioning to distribute new schemas automatically. Verify sequence ordering and DDL through the coordinator. |
 | [YugabyteDB Aeon](https://docs.yugabyte.com/stable/additional-features/colocation/) | Distributes tablets. Database colocation can put all schemas on one tablet. Check [sequence caching](https://docs.yugabyte.com/stable/api/ysql/the-sql-language/statements/ddl_create_sequence/) across sessions before relying on watch progress. |
 | [Aurora PostgreSQL Limitless](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-architecture.html) | Standard tables share a shard. Sharding requires explicit columns and changes to SQL and unique keys. [Router-local sequence chunks](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-reference.DDL-limitations.html) can produce out-of-order revisions. |
-| [Aurora DSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html) | One built-in database with [automatic partitioning by key](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html). Requires work on DDL, locking and [revision allocation](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/create-sequence-syntax-support.html). |
-| [Google Spanner PostgreSQL interface](https://docs.cloud.google.com/spanner/docs/named-schemas) | Named schemas require qualified table names. No schema search path. Its [bit-reversed sequences](https://docs.cloud.google.com/spanner/docs/primary-key-default-value) don't provide Kine revision ordering. |
-| MySQL, Vitess / PlanetScale, [TiDB](https://docs.pingcap.com/tidbcloud/auto-increment/) | Future driver work. Check database provisioning and revision ordering across writers. See [MySQL and Vitess provisioning](#mysql-and-vitess-provisioning). |
 
-### Sharding ordinary PostgreSQL
+#### Sharding ordinary PostgreSQL
 
 Start with one PostgreSQL server. If events become a bottleneck, you could
 move `kine_events` to a second server and keep the same mux endpoint.
@@ -88,14 +88,31 @@ This setup is untested with mux. Verify that schema creation, advisory locks
 and pooled queries all reach the same server for each resource. Operators
 must migrate the data and revision sequence and switch all replicas together.
 
-### MySQL and Vitess provisioning
+### MySQL
 
-Mux currently accepts only PostgreSQL URLs. A future MySQL opener could use
-the same resource names and keep one endpoint and the table name `kine`.
+A future MySQL opener could keep one endpoint and the table name `kine`
+by selecting a database per resource for each connection pool.
 In [MySQL](https://dev.mysql.com/doc/refman/8.0/en/create-database.html),
 a schema is a database. With the appropriate grants, the opener could run
-`CREATE DATABASE IF NOT EXISTS kine_pods` on first use and select that
-database for the pods connection pool.
+`CREATE DATABASE IF NOT EXISTS kine_pods` on first use. Databases on one
+MySQL server share its write capacity.
+
+#### TiDB
+
+[TiDB supports the same database creation syntax](https://docs.pingcap.com/tidbcloud/sql-statement-create-database/).
+Each resource's `kine` table has a distinct table ID, so its rows and indexes
+occupy separate key ranges. TiDB's [Placement Driver](https://docs.pingcap.com/tidb/stable/tidb-scheduling/)
+can balance the Regions that hold those ranges across TiKV nodes. This lets
+pods and events write to different nodes, though sequential inserts into
+one busy resource can still [concentrate writes in one Region](https://docs.pingcap.com/tidb/stable/troubleshoot-hot-spot-issues/).
+
+TiDB's default `AUTO_INCREMENT` caching can allocate IDs out of order across
+SQL servers. A mux implementation should test [`AUTO_ID_CACHE 1`](https://docs.pingcap.com/tidbcloud/auto-increment/)
+on each table for increasing ID allocation. Concurrent transactions can
+still commit out of order, and failover can leave gaps. Verify watch replay
+and progress under both conditions.
+
+#### Vitess and PlanetScale
 
 In [Vitess](https://vitess.io/docs/25.0/reference/features/vschema/), the
 database name selects a keyspace. Each pool could select its own unsharded
@@ -109,6 +126,16 @@ that provisions the database and updates the topology and VSchema routing
 metadata. Otherwise, operators would have to pre-create each keyspace,
 including those for new CRDs. Verify this capability with managed providers
 such as PlanetScale. Server provisioning and placement stay outside mux.
+
+### Other
+
+These distributed services expose PostgreSQL interfaces but require changes
+to how Kine creates objects or allocates revisions.
+
+| Option | How writes scale and what to check |
+| --- | --- |
+| [Aurora DSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html) | One built-in database with [automatic partitioning by key](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html). Requires work on DDL, locking and [revision allocation](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/create-sequence-syntax-support.html). |
+| [Google Spanner PostgreSQL interface](https://docs.cloud.google.com/spanner/docs/named-schemas) | Named schemas require qualified table names. No schema search path. Its [bit-reversed sequences](https://docs.cloud.google.com/spanner/docs/primary-key-default-value) don't provide Kine revision ordering. |
 
 ## Revisions and maintenance
 
