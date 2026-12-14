@@ -11,6 +11,7 @@ import (
 
 	"github.com/k3s-io/kine/pkg/drivers"
 	"github.com/k3s-io/kine/pkg/drivers/mux/internal/lazymap"
+	"github.com/k3s-io/kine/pkg/drivers/pgsql"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -43,30 +44,54 @@ func TestRoute(t *testing.T) {
 	}
 }
 
-func TestMuxTemplates(t *testing.T) {
-	for _, template := range []string{"postgres://server/{database}", "postgresql://server/cluster_{database}?sslmode=require"} {
-		leader, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: template})
+func TestMuxEndpoints(t *testing.T) {
+	for _, dsn := range []string{"postgres://user@host/cluster1", "postgresql://server/cluster_1?sslmode=require", "postgres://server/cluster-1?serial_normalization=sql_sequence"} {
+		leader, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: dsn})
 		if err != nil || !leader {
-			t.Errorf("New(%q): leader=%t, err=%v", template, leader, err)
+			t.Errorf("New(%q): leader=%t, err=%v", dsn, leader, err)
 		}
 	}
-	for _, template := range []string{
-		"mysql://server/{database}", "sqlite:///tmp/{database}.db", "postgres:/{database}",
-		"postgres://server/fixed", "postgres://server/fixed?application_name={database}",
-		"postgres://server/{database}_{database}", "postgres://server/{database}?dbname=fixed",
-		"postgres://server/schema/{database}", "postgres://server/" + strings.Repeat("x", 46) + "{database}",
+	for _, dsn := range []string{
+		"mysql://server/db", "sqlite:///tmp/db", "postgres:/db", "postgres://server", "postgres://server/",
+		"postgres://server/{database}", "postgres://server/db_{database}", "postgres://server/db?dbname=other",
+		"postgres://server/db?search_path=public", "postgres://server/db?options=-c%20search_path%3Dpublic",
+		"postgres://server/db?database=other", "postgres://server/db/schema", "postgres://server/" + strings.Repeat("x", 64),
 	} {
-		if _, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: template}); err == nil {
-			t.Errorf("New(%q) accepted invalid template", template)
+		if _, _, err := New(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: dsn}); err == nil {
+			t.Errorf("accepted %q", dsn)
 		}
 	}
 }
 
-func TestShorten(t *testing.T) {
+func TestSchemaName(t *testing.T) {
+	if got := schemaName("pods"); got != "kine_pods" {
+		t.Fatal(got)
+	}
 	prefix := strings.Repeat("a", 60)
-	a := shorten(prefix+"widgets", 30)
-	if len(a) != 30 || a != shorten(prefix+"widgets", 30) || a == shorten(prefix+"things", 30) {
+	a := schemaName(prefix + "widgets")
+	if len(a) != 63 || !strings.HasPrefix(a, "kine_") || a != schemaName(prefix+"widgets") || a == schemaName(prefix+"things") {
 		t.Fatalf("invalid shortened name %q", a)
+	}
+}
+
+func TestPoolSearchPath(t *testing.T) {
+	for _, cockroach := range []bool{false, true} {
+		cfg := drivers.Config{Scheme: "postgres", DataSourceName: "user@host/cluster1?sslmode=disable&application_name=kine%20test"}
+		if err := configurePool(&cfg, "kine_pods", cockroach); err != nil {
+			t.Fatal(err)
+		}
+		config, err := pgsql.ParseConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := config.RuntimeParams
+		if config.Database != "cluster1" || params["search_path"] != "kine_pods" || params["application_name"] != "kine test" || (params["serial_normalization"] == "sql_sequence") != cockroach {
+			t.Fatalf("database %q parameters %v", config.Database, params)
+		}
+	}
+	cfg := drivers.Config{Scheme: "postgres", DataSourceName: "host/cluster1?serial_normalization=rowid"}
+	if err := configurePool(&cfg, "kine_pods", true); err == nil {
+		t.Fatal("accepted non-sequential revisions")
 	}
 }
 
@@ -126,11 +151,11 @@ func TestCompactOpenChildren(t *testing.T) {
 
 func TestMuxLeaderElect(t *testing.T) {
 	var opens int
-	open := func(context.Context, *sync.WaitGroup, *drivers.Config) (server.Backend, error) {
+	open := func(context.Context, *sync.WaitGroup, *drivers.Config, string) (server.Backend, error) {
 		opens++
 		return new(testChild), nil
 	}
-	leader, db, err := newBackend(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: "postgres://server/{database}"}, open)
+	leader, db, err := newBackend(t.Context(), new(sync.WaitGroup), &drivers.Config{DataSourceName: "postgres://server/cluster1"}, open)
 	if err != nil || !leader || opens != 0 {
 		t.Fatalf("New: leaderElect=%t, opens=%d, err=%v", leader, opens, err)
 	}
@@ -145,8 +170,8 @@ func TestMuxLeaderElect(t *testing.T) {
 func TestStartFailsIfDefaultCannotOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed := errors.New("cannot open default")
-		open := func(_ context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (server.Backend, error) {
-			if cfg.DataSourceName != "server/default" {
+		open := func(_ context.Context, _ *sync.WaitGroup, cfg *drivers.Config, name string) (server.Backend, error) {
+			if name != "default" || cfg.DataSourceName != "server/cluster1" {
 				t.Errorf("unexpected startup database %q", cfg.DataSourceName)
 			}
 			return nil, failed
@@ -154,7 +179,7 @@ func TestStartFailsIfDefaultCannotOpen(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var wg sync.WaitGroup
-		_, db, err := newBackend(ctx, &wg, &drivers.Config{DataSourceName: "postgres://server/{database}"}, open)
+		_, db, err := newBackend(ctx, &wg, &drivers.Config{DataSourceName: "postgres://server/cluster1"}, open)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,15 +197,15 @@ func TestConcurrentChildOpen(t *testing.T) {
 		release := make(chan struct{})
 		failed := errors.New("open failed")
 		db := new(testChild)
-		open := func(ctx context.Context, _ *sync.WaitGroup, cfg *drivers.Config) (server.Backend, error) {
+		open := func(ctx context.Context, _ *sync.WaitGroup, cfg *drivers.Config, name string) (server.Backend, error) {
 			cfg.MetricsRegisterer.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_pool"}))
-			switch cfg.DataSourceName {
-			case "server/pods":
+			switch name {
+			case "pods":
 				if opens.Add(1) == 1 {
 					<-release
 					return nil, failed
 				}
-			case "server/events":
+			case "events":
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}
@@ -190,7 +215,7 @@ func TestConcurrentChildOpen(t *testing.T) {
 		defer stop()
 		wg := new(sync.WaitGroup)
 		registry := prometheus.NewRegistry()
-		_, driver, err := newBackend(ctx, wg, &drivers.Config{DataSourceName: "postgres://server/{database}", MetricsRegisterer: registry}, open)
+		_, driver, err := newBackend(ctx, wg, &drivers.Config{DataSourceName: "postgres://server/cluster1", MetricsRegisterer: registry}, open)
 		if err != nil {
 			t.Fatal(err)
 		}

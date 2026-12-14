@@ -44,7 +44,7 @@ func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	}
 	id := stream.sent[0].WatchId
 
-	// The database is at 20, but the client still needs the historical events.
+	// The resource is at 20, but the client still needs the historical events.
 	if err := s.progress(false, 0); err != nil {
 		t.Fatal(err)
 	}

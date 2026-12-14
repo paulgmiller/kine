@@ -1,8 +1,6 @@
 package mux
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -10,7 +8,7 @@ import (
 
 const registry = "/registry/"
 
-// collection returns a resource's exact storage root and database name.
+// collection returns a resource's exact storage root and resource name.
 // Neither namespace nor object name participates in the route.
 func collection(key string) (root, name string) {
 	path, ok := strings.CutPrefix(key, registry)
@@ -40,15 +38,6 @@ func collection(key string) (root, name string) {
 	return "", "default"
 }
 
-// The double underscore cannot occur in a name derived from valid DNS labels.
-func shorten(name string, limit int) string {
-	if len(name) <= limit {
-		return name
-	}
-	sum := sha256.Sum256([]byte(name))
-	return name[:limit-18] + "__" + hex.EncodeToString(sum[:8])
-}
-
 func route(key, end string) (string, error) {
 	if key == "" {
 		return "", crossRange
@@ -57,7 +46,7 @@ func route(key, end string) (string, error) {
 	if end == "" || end == key+"\x00" {
 		return name, nil
 	}
-	// Intervals entirely outside the registry use the default database.
+	// Intervals entirely outside the registry use the default backend.
 	if key >= "/registry0" || (end != "\x00" && end <= registry) {
 		return "default", nil
 	}

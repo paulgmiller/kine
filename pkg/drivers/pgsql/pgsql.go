@@ -320,7 +320,8 @@ func ParseConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, er
 	for k, v := range queryMap {
 		params.Add(k, v[0])
 	}
-	u.RawQuery = params.Encode()
+	// pgx treats + literally in connection URIs. Preserve spaces as %20.
+	u.RawQuery = strings.ReplaceAll(params.Encode(), "+", "%20")
 	config, err := pgx.ParseConfig(u.String())
 	if err != nil {
 		return nil, err

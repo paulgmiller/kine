@@ -1,11 +1,10 @@
-// Package mux routes Kubernetes storage prefixes to independent Kine databases.
+// Package mux routes Kubernetes storage prefixes to independent Kine backends.
 package mux
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/k3s-io/kine/pkg/drivers"
@@ -18,29 +17,25 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const token = "{database}"
-
-var unscoped = status.Error(codes.Unimplemented, "mux revisions are scoped to one database")
-var crossRange = status.Error(codes.InvalidArgument, "range spans mux databases")
+var unscoped = status.Error(codes.Unimplemented, "mux revisions are scoped to one resource")
+var crossRange = status.Error(codes.InvalidArgument, "range spans mux resources")
 
 func init() { drivers.Register("mux", New) }
 
 type backend struct {
-	nameLimit int
-	children  *lazymap.Map[server.Backend]
+	children *lazymap.Map[server.Backend]
 }
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
+	if err := validatePostgres(cfg.DataSourceName); err != nil {
+		return false, nil, err
+	}
 	return newBackend(ctx, wg, cfg, openPostgres)
 }
 
-type databaseOpener func(context.Context, *sync.WaitGroup, *drivers.Config) (server.Backend, error)
+type childOpener func(context.Context, *sync.WaitGroup, *drivers.Config, string) (server.Backend, error)
 
-func newBackend(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config, open databaseOpener) (bool, server.Backend, error) {
-	limit, err := postgresNameLimit(cfg.DataSourceName)
-	if err != nil {
-		return false, nil, err
-	}
+func newBackend(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config, open childOpener) (bool, server.Backend, error) {
 	childConfig := *cfg
 	childConfig.Scheme, childConfig.DataSourceName = util.SchemeAndAddress(cfg.DataSourceName)
 	if cfg.MetricsRegisterer != nil {
@@ -50,11 +45,11 @@ func newBackend(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config, op
 		}
 		childConfig.MetricsRegisterer = pools
 	}
-	b := &backend{nameLimit: limit}
+	b := &backend{}
 	b.children = lazymap.New(ctx, wg, func(ctx context.Context, name string) (server.Backend, error) {
-		return openDatabase(ctx, wg, childConfig, name, open)
+		return openChild(ctx, wg, childConfig, name, open)
 	})
-	// Multiple K3s servers can share these databases and require leader election.
+	// Multiple K3s servers can share this data and require leader election.
 	return true, b, nil
 }
 
@@ -63,16 +58,14 @@ func (b *backend) Start(_ context.Context) error {
 	return err
 }
 
-func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config, name string, open databaseOpener) (_ server.Backend, err error) {
-	cfg.DataSourceName = strings.Replace(cfg.DataSourceName, token, name, 1)
-	cfg.Endpoint = cfg.Scheme + "://" + cfg.DataSourceName
+func openChild(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config, name string, open childOpener) (_ server.Backend, err error) {
 	// Publish pool metrics only after successful initialization so a failed
 	// attempt can be retried without registering the same collector twice.
 	pools := cfg.MetricsRegisterer
 	var registry *prometheus.Registry
 	if pools != nil {
 		registry = prometheus.NewRegistry()
-		cfg.MetricsRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{"mux_database": name}, registry)
+		cfg.MetricsRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{"mux_resource": name}, registry)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	// Successful children live until mux shutdown. Release failed attempts immediately.
@@ -81,7 +74,7 @@ func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config
 			cancel()
 		}
 	}()
-	db, err := open(ctx, wg, &cfg)
+	db, err := open(ctx, wg, &cfg, name)
 	if err == nil {
 		err = db.Start(ctx)
 	}
@@ -89,7 +82,7 @@ func openDatabase(parent context.Context, wg *sync.WaitGroup, cfg drivers.Config
 		err = pools.Register(registry)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open mux database %s: %w", name, err)
+		return nil, fmt.Errorf("open mux resource %s: %w", name, err)
 	}
 	return db, nil
 }
@@ -99,7 +92,7 @@ func (b *backend) resolveBackend(_ context.Context, key, end string) (server.Bac
 	if err != nil {
 		return nil, err
 	}
-	return b.children.GetOrCreate(shorten(name, b.nameLimit))
+	return b.children.GetOrCreate(name)
 }
 
 // Compact uses the request as a maintenance tick. Its revision has no meaning across children.

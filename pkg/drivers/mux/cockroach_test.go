@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -19,11 +20,16 @@ import (
 )
 
 func TestCockroach(t *testing.T) {
-	template := os.Getenv("KINE_MUX_TEST_DSN")
-	if template == "" {
-		t.Skip("set KINE_MUX_TEST_DSN to a disposable CockroachDB template containing {database}")
+	dsn := os.Getenv("KINE_MUX_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set KINE_MUX_TEST_DSN to a disposable PostgreSQL or CockroachDB server")
 	}
-	template = strings.Replace(template, "{database}", fmt.Sprintf("t%d_{database}", time.Now().UnixNano()), 1)
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal("invalid test URL")
+	}
+	u.Path = fmt.Sprintf("/mux_test_%d", time.Now().UnixNano())
+	dsn = u.String()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	connect := func(dsn string) (*clientv3.Client, func()) {
@@ -43,11 +49,11 @@ func TestCockroach(t *testing.T) {
 		t.Cleanup(close)
 		return c, close
 	}
-	c, close := connect("mux://" + template)
+	c, close := connect("mux://" + dsn)
 	pod := "/registry/pods/default/a"
 	event := "/registry/events/default/a"
 	cr := "/registry/example.org/widgets/default/a"
-	otherCR := "/registry/other.org/widgets/default/a"
+	otherCR := "/registry/other.org/my-widgets/default/a"
 	put := func(key string) int64 {
 		r, err := c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).Then(clientv3.OpPut(key, "payload")).Commit()
 		if err != nil || !r.Succeeded {
@@ -56,7 +62,7 @@ func TestCockroach(t *testing.T) {
 		return r.Header.Revision
 	}
 	// Two replicas encounter the same uninitialized destination at once.
-	other, closeOther := connect("mux://" + template)
+	other, closeOther := connect("mux://" + dsn)
 	errs := make(chan error, 2)
 	for _, client := range []*clientv3.Client{c, other} {
 		go func() { _, err := client.Get(ctx, pod); errs <- err }()
@@ -81,20 +87,21 @@ func TestCockroach(t *testing.T) {
 	t.Logf("first custom resource get %s, subsequent get %s", firstDuration, time.Since(warmAccess))
 	put(cr)
 	put(otherCR)
-	for name, key := range map[string]string{"pods": pod, "events": event, "example_org_widgets": cr, "other_org_widgets": otherCR} {
-		db, err := pgx.Connect(ctx, strings.Replace(template, "{database}", name, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var n int
-		err = db.QueryRow(ctx, "SELECT count(*) FROM kine WHERE name IN ($1,$2,$3,$4) AND name <> $5", pod, event, cr, otherCR, key).Scan(&n)
-		if err != nil || n != 0 {
-			t.Fatalf("unexpected placement in %s: %d %v", name, n, err)
-		}
-		err = db.QueryRow(ctx, "SELECT count(*) FROM kine WHERE name=$1", key).Scan(&n)
-		db.Close(ctx)
-		if err != nil || n != 1 {
-			t.Fatalf("missing %s: %d %v", key, n, err)
+	db, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	var public bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='kine')").Scan(&public); err != nil || public {
+		t.Fatalf("public.kine exists=%v err=%v", public, err)
+	}
+	for name, key := range map[string]string{"pods": pod, "events": event, "example_org_widgets": cr, "other_org_my-widgets": otherCR} {
+		table := pgx.Identifier{"kine_" + name, "kine"}.Sanitize()
+		var count, own int
+		err = db.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE name=$5) FROM "+table+" WHERE name IN ($1,$2,$3,$4)", pod, event, cr, otherCR, key).Scan(&count, &own)
+		if err != nil || count != 1 || own != 1 {
+			t.Fatalf("placement in %s: total %d own %d err %v", name, count, own, err)
 		}
 	}
 	for range 6 {
@@ -107,7 +114,7 @@ func TestCockroach(t *testing.T) {
 		t.Fatalf("cross range: %v", err)
 	}
 	// The requested pod revision is too low to compact this events revision.
-	// Only a tick using the events database's own revision can make it unreadable.
+	// Only a tick using the events schema's own revision can make it unreadable.
 	if _, err := c.Get(ctx, event, clientv3.WithRev(eventRev-4)); !errors.Is(err, rpctypes.ErrCompacted) {
 		t.Fatalf("events history after mux tick: %v", err)
 	}
@@ -115,7 +122,7 @@ func TestCockroach(t *testing.T) {
 		t.Fatalf("pod history after event compaction: %v", err)
 	}
 	close()
-	c, _ = connect("mux://" + template)
+	c, _ = connect("mux://" + dsn)
 	r, err := c.Get(ctx, "/registry/events/", clientv3.WithPrefix(), clientv3.WithLimit(1), clientv3.WithRev(eventRev))
 	if err != nil || !r.More || len(r.Kvs) != 1 {
 		t.Fatalf("page: %v %v", r, err)
@@ -160,18 +167,18 @@ func TestCockroach(t *testing.T) {
 
 }
 
-// The supplied role owns the expanded default database and has no CREATEDB.
-// The pods database must initially be absent.
+// The supplied role owns the kine_default schema and cannot create schemas.
+// The kine_pods schema must initially be absent.
 func TestPrecreatedCockroach(t *testing.T) {
-	template := os.Getenv("KINE_MUX_PRECREATED_DSN")
-	if template == "" {
+	dsn := os.Getenv("KINE_MUX_PRECREATED_DSN")
+	if dsn == "" {
 		t.Skip("set KINE_MUX_PRECREATED_DSN to exercise a restricted login")
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	wg := new(sync.WaitGroup)
 	defer func() { stop(); wg.Wait() }()
 	ep, err := endpoint.Listen(ctx, endpoint.Config{
-		Endpoint: "mux://" + template, Listener: "tcp://127.0.0.1:0", WaitGroup: wg,
+		Endpoint: "mux://" + dsn, Listener: "tcp://127.0.0.1:0", WaitGroup: wg,
 		PollInterval: 50 * time.Millisecond, NotifyInterval: time.Second, CompactBatchSize: 1000, PollBatchSize: 100,
 	})
 	if err != nil {

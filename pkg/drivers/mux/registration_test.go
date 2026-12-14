@@ -72,7 +72,7 @@ func TestRegisteredMuxWatch(t *testing.T) {
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() { cancel(); wg.Wait() })
-	b := &backend{nameLimit: 63, children: lazymap.New(ctx, &wg, func(_ context.Context, name string) (server.Backend, error) {
+	b := &backend{children: lazymap.New(ctx, &wg, func(_ context.Context, name string) (server.Backend, error) {
 		return idleChild{rev: map[string]int64{"pods": 100, "events": 7}[name]}, nil
 	})}
 	stream := registeredWatch(t, server.New(b, "http", time.Hour, ""))

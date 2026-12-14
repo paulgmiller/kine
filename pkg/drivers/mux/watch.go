@@ -53,7 +53,7 @@ type rangeBatch struct {
 }
 
 // One loop owns all watch state and sends every response. Progress requests and
-// batches from different databases can interleave without sharing revisions.
+// batches from different resources can interleave without sharing revisions.
 func (h *watchServer) Watch(ws etcdserverpb.Watch_WatchServer) error {
 	interval := h.interval
 	ctx, cancel := context.WithCancel(ws.Context())
@@ -70,7 +70,7 @@ func (h *watchServer) Watch(ws etcdserverpb.Watch_WatchServer) error {
 			}
 			request := rangeRequest{WatchRequest: r}
 			if create := r.GetCreateRequest(); create != nil {
-				// Opening a cold database must not block delivery on established watches.
+				// Opening a cold resource must not block delivery on established watches.
 				request.watch, request.result, request.err = openRange(ctx, h.backend.resolveBackend, create)
 			}
 			select {
