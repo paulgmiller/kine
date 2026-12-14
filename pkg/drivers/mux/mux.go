@@ -122,14 +122,6 @@ func (b *backend) Compact(ctx context.Context, _ int64) (int64, error) {
 
 func (b *backend) CurrentRevision(context.Context) (int64, error) { return 0, unscoped }
 
-func (b *backend) WatchRange(ctx context.Context, key, end string, revision int64) (server.WatchResult, error) {
-	db, err := b.resolveBackend(ctx, key, end)
-	if err != nil {
-		return server.WatchResult{}, err
-	}
-	return db.Watch(ctx, revision), nil
-}
-
 func (b *backend) Watch(context.Context, int64) server.WatchResult {
 	events := make(chan server.EventBatch)
 	close(events)

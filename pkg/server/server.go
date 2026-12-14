@@ -33,9 +33,18 @@ func New(backend Backend, scheme string, notifyInterval time.Duration, emulatedE
 	}
 }
 
+// A backend with independent revision spaces must manage progress per watch.
+type watchServerProvider interface {
+	WatchServer(time.Duration) etcdserverpb.WatchServer
+}
+
 func (k *KVServerBridge) Register(server *grpc.Server) {
 	etcdserverpb.RegisterLeaseServer(server, k)
-	etcdserverpb.RegisterWatchServer(server, k)
+	var watch etcdserverpb.WatchServer = k
+	if provider, ok := k.limited.backend.(watchServerProvider); ok {
+		watch = provider.WatchServer(k.limited.notifyInterval)
+	}
+	etcdserverpb.RegisterWatchServer(server, watch)
 	etcdserverpb.RegisterKVServer(server, k)
 	etcdserverpb.RegisterClusterServer(server, k)
 	etcdserverpb.RegisterMaintenanceServer(server, k)

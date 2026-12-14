@@ -1,9 +1,10 @@
-package server
+package mux
 
 import (
+	"context"
 	"testing"
 
-	"context"
+	"github.com/k3s-io/kine/pkg/server"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 )
 
@@ -17,17 +18,23 @@ func (s *recordingWatchStream) Send(r *etcdserverpb.WatchResponse) error {
 	return nil
 }
 
-type replayBackend struct{ result WatchResult }
+type replayBackend struct {
+	server.Backend
+	result server.WatchResult
+}
 
-func (b replayBackend) WatchRange(context.Context, string, string, int64) (WatchResult, error) {
-	return b.result, nil
+func (b replayBackend) resolve(context.Context, string, string) (server.Backend, error) {
+	return b, nil
+}
+func (b replayBackend) Watch(context.Context, int64) server.WatchResult {
+	return b.result
 }
 
 func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	stream := new(recordingWatchStream)
-	s := rangeStream{stream, make(map[int64]*rangeWatch)}
-	backend := replayBackend{WatchResult{CurrentRevision: 20, Eventc: make(chan EventBatch)}}
-	w, wr, err := openRange(t.Context(), backend, &etcdserverpb.WatchCreateRequest{Key: []byte("pod")})
+	s := rangeStream{Watch_WatchServer: stream, watches: make(map[int64]*rangeWatch)}
+	backend := replayBackend{result: server.WatchResult{CurrentRevision: 20, Eventc: make(chan server.EventBatch)}}
+	w, wr, err := openRange(t.Context(), backend.resolve, &etcdserverpb.WatchCreateRequest{Key: []byte("pod")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,8 +51,8 @@ func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	if len(stream.sent) != 1 {
 		t.Fatal("reported progress before replay")
 	}
-	events := []*Event{{Create: true, KV: &KeyValue{Key: "pod", ModRevision: 10}}}
-	if err := s.deliver(rangeBatch{id: id, batch: EventBatch{CurrentRev: 10, Events: events}}); err != nil {
+	events := []*server.Event{{Create: true, KV: &server.KeyValue{Key: "pod", ModRevision: 10}}}
+	if err := s.deliver(rangeBatch{id: id, batch: server.EventBatch{CurrentRev: 10, Events: events}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(stream.sent) != 3 || len(stream.sent[1].Events) != 1 || stream.sent[2].Header.Revision != 10 || len(stream.sent[2].Events) != 0 {
@@ -53,7 +60,7 @@ func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	}
 
 	// A later batch only contains keys outside this watch.
-	if err := s.deliver(rangeBatch{id: id, batch: EventBatch{CurrentRev: 15}}); err != nil {
+	if err := s.deliver(rangeBatch{id: id, batch: server.EventBatch{CurrentRev: 15}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.progress(true, 0); err != nil {
@@ -68,13 +75,20 @@ func TestRangeWatchProgressDuringReplay(t *testing.T) {
 	if len(stream.sent) != 4 || stream.sent[3].WatchId != id || stream.sent[3].Header.Revision != 15 {
 		t.Fatalf("expected directed progress at 15, got %v", stream.sent)
 	}
+	w.periodic = true
+	if err := s.progress(true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(stream.sent) != 5 || stream.sent[4].Header.Revision != 15 || stream.sent[4].WatchId != id {
+		t.Fatalf("periodic progress: %v", stream.sent)
+	}
 }
 
 func TestRangeWatchCompactedOnCreate(t *testing.T) {
 	stream := new(recordingWatchStream)
-	s := rangeStream{stream, make(map[int64]*rangeWatch)}
-	backend := replayBackend{WatchResult{CurrentRevision: 20, CompactRevision: 10}}
-	w, wr, err := openRange(t.Context(), backend, &etcdserverpb.WatchCreateRequest{Key: []byte("pod"), StartRevision: 5})
+	s := rangeStream{Watch_WatchServer: stream, watches: make(map[int64]*rangeWatch)}
+	backend := replayBackend{result: server.WatchResult{CurrentRevision: 20, CompactRevision: 10}}
+	w, wr, err := openRange(t.Context(), backend.resolve, &etcdserverpb.WatchCreateRequest{Key: []byte("pod"), StartRevision: 5})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,17 +1,25 @@
-package server
+package mux
 
 import (
-	"bytes"
 	"context"
-	"sync/atomic"
 	"time"
 
+	"github.com/k3s-io/kine/pkg/server"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-type rangeWatcher interface {
-	WatchRange(ctx context.Context, key, end string, revision int64) (WatchResult, error)
+type watchServer struct {
+	etcdserverpb.UnsafeWatchServer
+	backend  *backend
+	interval time.Duration
 }
+
+func (b *backend) WatchServer(interval time.Duration) etcdserverpb.WatchServer {
+	return &watchServer{backend: b, interval: interval}
+}
+
+type resolveFunc func(context.Context, string, string) (server.Backend, error)
 
 type rangeWatch struct {
 	ctx      context.Context
@@ -26,29 +34,31 @@ type rangeWatch struct {
 
 type rangeStream struct {
 	etcdserverpb.Watch_WatchServer
+	nextID  int64
 	watches map[int64]*rangeWatch
 }
 
 type rangeRequest struct {
 	*etcdserverpb.WatchRequest
 	watch  *rangeWatch
-	result WatchResult
+	result server.WatchResult
 	err    error
 }
 
 type rangeBatch struct {
 	id     int64
-	batch  EventBatch
+	batch  server.EventBatch
 	closed bool
 	err    error
 }
 
 // One loop owns all watch state and sends every response. Progress requests and
 // batches from different databases can interleave without sharing revisions.
-func watchRanges(ws etcdserverpb.Watch_WatchServer, backend rangeWatcher, interval time.Duration) error {
+func (h *watchServer) Watch(ws etcdserverpb.Watch_WatchServer) error {
+	interval := h.interval
 	ctx, cancel := context.WithCancel(ws.Context())
 	defer cancel()
-	s := rangeStream{ws, make(map[int64]*rangeWatch)}
+	s := rangeStream{Watch_WatchServer: ws, watches: make(map[int64]*rangeWatch)}
 	requests := make(chan rangeRequest)
 	recvErr := make(chan error, 1)
 	go func() {
@@ -61,7 +71,7 @@ func watchRanges(ws etcdserverpb.Watch_WatchServer, backend rangeWatcher, interv
 			request := rangeRequest{WatchRequest: r}
 			if create := r.GetCreateRequest(); create != nil {
 				// Opening a cold database must not block delivery on established watches.
-				request.watch, request.result, request.err = openRange(ctx, backend, create)
+				request.watch, request.result, request.err = openRange(ctx, h.backend.resolveBackend, create)
 			}
 			select {
 			case requests <- request:
@@ -105,24 +115,22 @@ func watchRanges(ws etcdserverpb.Watch_WatchServer, backend rangeWatcher, interv
 	}
 }
 
-func openRange(parent context.Context, backend rangeWatcher, r *etcdserverpb.WatchCreateRequest) (*rangeWatch, WatchResult, error) {
+func openRange(parent context.Context, resolve resolveFunc, r *etcdserverpb.WatchCreateRequest) (*rangeWatch, server.WatchResult, error) {
 	ctx, cancel := context.WithCancel(parent)
-	key, end := string(r.Key), string(r.RangeEnd)
-	if bytes.Equal(r.Key, compactRevKey) {
-		key = string(compactRevAPI)
-	}
-	if key == "\x00" && end == "\x00" {
-		key, end = "", ""
-	}
-	var wr WatchResult
+	key, end := server.WatchRangeKeys(r)
+	var wr server.WatchResult
 	var err error
 	switch {
 	case r.WatchId != 0:
-		err = ErrInvalidWatch
+		err = server.ErrInvalidWatch
 	case r.StartRevision < 0:
-		err = ErrCompacted
+		err = server.ErrCompacted
 	default:
-		wr, err = backend.WatchRange(ctx, key, end, r.StartRevision)
+		var db server.Backend
+		db, err = resolve(ctx, key, end)
+		if err == nil {
+			wr = db.Watch(ctx, r.StartRevision)
+		}
 	}
 	if err != nil {
 		cancel()
@@ -133,10 +141,11 @@ func openRange(parent context.Context, backend rangeWatcher, r *etcdserverpb.Wat
 
 func (s *rangeStream) create(r rangeRequest, batches chan<- rangeBatch) error {
 	if r.err != nil {
-		return s.Send(&etcdserverpb.WatchResponse{Header: &etcdserverpb.ResponseHeader{}, WatchId: invalidWatchID, Created: true, Canceled: true, CancelReason: r.err.Error()})
+		return s.Send(&etcdserverpb.WatchResponse{Header: &etcdserverpb.ResponseHeader{}, WatchId: clientv3.InvalidWatchID, Created: true, Canceled: true, CancelReason: r.err.Error()})
 	}
 	w, wr := r.watch, r.result
-	id := atomic.AddInt64(&watchID, 1)
+	s.nextID++
+	id := s.nextID
 	if err := s.Send(&etcdserverpb.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: wr.CurrentRevision}, WatchId: id, Created: true}); err != nil {
 		w.cancel()
 		return err
@@ -144,7 +153,7 @@ func (s *rangeStream) create(r rangeRequest, batches chan<- rangeBatch) error {
 	w.lastSend = time.Now()
 	s.watches[id] = w
 	if wr.CompactRevision != 0 {
-		return s.closeWatch(id, wr.CurrentRevision, wr.CompactRevision, ErrCompacted)
+		return s.closeWatch(id, wr.CurrentRevision, wr.CompactRevision, server.ErrCompacted)
 	}
 	go func() {
 		for {
@@ -196,7 +205,7 @@ func (s *rangeStream) deliver(b rangeBatch) error {
 	if b.closed {
 		return s.closeWatch(b.id, 0, 0, b.err)
 	}
-	events := toEvents(w.key, w.end, w.start, b.batch)
+	events := server.WatchEvents(w.key, w.end, w.start, b.batch)
 	if len(events) != 0 {
 		if err := s.Send(&etcdserverpb.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: b.batch.CurrentRev}, WatchId: b.id, Events: events}); err != nil {
 			return err
