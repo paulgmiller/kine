@@ -73,7 +73,42 @@ are deployment candidates that still need compatibility testing.
 | [Aurora PostgreSQL Limitless](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-architecture.html) | Standard tables share a shard. Sharding requires explicit columns and changes to SQL and unique keys. [Router-local sequence chunks](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-reference.DDL-limitations.html) can produce out-of-order revisions. |
 | [Aurora DSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html) | One built-in database with [automatic partitioning by key](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html). Requires work on DDL, locking and [revision allocation](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/create-sequence-syntax-support.html). |
 | [Google Spanner PostgreSQL interface](https://docs.cloud.google.com/spanner/docs/named-schemas) | Named schemas require qualified table names. No schema search path. Its [bit-reversed sequences](https://docs.cloud.google.com/spanner/docs/primary-key-default-value) don't provide Kine revision ordering. |
-| [MySQL](https://dev.mysql.com/doc/refman/8.0/en/create-database.html), [Vitess / PlanetScale](https://vitess.io/docs/24.0/user-guides/vschema-guide/overview/), [TiDB](https://docs.pingcap.com/tidbcloud/auto-increment/) | Future driver work. The resource name is passed separately to the opener. A MySQL opener could select a database, or Vitess could route to a configured keyspace. Verify ID ordering across writers. PostgreSQL search paths are specific to the current opener. |
+| MySQL, Vitess / PlanetScale, [TiDB](https://docs.pingcap.com/tidbcloud/auto-increment/) | Future driver work. Check database provisioning and revision ordering across writers. See [MySQL and Vitess provisioning](#mysql-and-vitess-provisioning). |
+
+### Sharding ordinary PostgreSQL
+
+Start with one PostgreSQL server. If events become a bottleneck, you could
+move `kine_events` to a second server and keep the same mux endpoint.
+[PgDog](https://docs.pgdog.dev/features/sharding/sharding-functions/#schema-based-sharding)
+can route queries by schema. A custom wrapper could instead read the
+`search_path` that mux sends at connection startup and pin the session to
+the server hosting that schema.
+
+This setup is untested with mux. Verify that schema creation, advisory locks
+and pooled queries all reach the same server for each resource. Operators
+must migrate the data and revision sequence and switch all replicas together.
+
+### MySQL and Vitess provisioning
+
+Mux currently accepts only PostgreSQL URLs. A future MySQL opener could use
+the same resource names and keep one endpoint and the table name `kine`.
+In [MySQL](https://dev.mysql.com/doc/refman/8.0/en/create-database.html),
+a schema is a database. With the appropriate grants, the opener could run
+`CREATE DATABASE IF NOT EXISTS kine_pods` on first use and select that
+database for the pods connection pool.
+
+In [Vitess](https://vitess.io/docs/25.0/reference/features/vschema/), the
+database name selects a keyspace. Each pool could select its own unsharded
+keyspace through the same VTGate endpoint. This keeps queries unambiguous
+even though every keyspace contains a table named `kine`.
+
+VTGate [rejects CREATE DATABASE by default](https://vitess.io/docs/25.0/reference/compatibility/mysql-compatibility/#createdrop-database).
+For on-demand creation, the provider would need to configure a
+[`DBDDLPlugin`](https://vitess.io/docs/25.0/reference/programs/vtgate/)
+that provisions the database and updates the topology and VSchema routing
+metadata. Otherwise, operators would have to pre-create each keyspace,
+including those for new CRDs. Verify this capability with managed providers
+such as PlanetScale. Server provisioning and placement stay outside mux.
 
 ## Revisions and maintenance
 
